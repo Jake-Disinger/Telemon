@@ -115,13 +115,22 @@ jobs:
           TELE_CLIMATOLOGY: ${{ github.workspace }}/pipeline/climatology.npz
         run: python pipeline/repair_aam.py
 
-      - name: US composites for the MJO, GWO, Bering Sea and Typhoon tabs (about 20-40 minutes the first time)
+      - name: Latest ENSO state (ONI)
+        continue-on-error: true
+        env:
+          TELE_DATA_DIR: ${{ github.workspace }}/site/data
+          TELE_STATE_DIR: ${{ github.workspace }}/site/_state
+          TELE_CLIMATOLOGY: ${{ github.workspace }}/pipeline/climatology.npz
+        run: python pipeline/enso_status.py
+
+      - name: US composites for the MJO, GWO, Bering Sea and Typhoon tabs (about 1-1.5 hours when rebuilt)
         id: comp
         continue-on-error: true
         env:
           TELE_CACHE_DIR: ${{ github.workspace }}/pipeline/cache
         run: |
-          if [ -f site/data/composites/index.json ] && [ "${{ inputs.composites }}" != "true" ] && [ "${{ inputs.rebuild }}" != "true" ]; then
+          current=$(python -c "import json; print(json.load(open('site/data/composites/index.json')).get('version', 1))" 2>/dev/null || echo 0)
+          if [ "$current" = "2" ] && [ "${{ inputs.composites }}" != "true" ] && [ "${{ inputs.rebuild }}" != "true" ]; then
             echo "US composites already built (tick 'Rebuild the US composites' to redo them)."
           else
             echo "built=yes" >> "$GITHUB_OUTPUT"
