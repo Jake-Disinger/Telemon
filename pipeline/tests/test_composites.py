@@ -84,7 +84,7 @@ def fake_world():
     T = base[:, None, None] + noise + rng.normal(scale=2.0, size=(N, 26, 60))
     # MJO: steady rotation, 48-day period, amplitude 1.5
     ang = -np.pi + 2 * np.pi * np.arange(N) / 48.0
-    r1, r2 = 1.5 * np.cos(ang), 1.5 * np.sin(ang)
+    r1, r2 = 1.6 * np.cos(ang), 1.6 * np.sin(ang)
     ph = bc.mjo_phase(r1, r2)
     # Bering: AR(1) index
     z = np.zeros(N)
@@ -115,7 +115,8 @@ def run_build(w, out):
         return [w["dates"][i] for i in idx], w["lats"], w["lons"], arr
 
     sd = np.full(366, 100.0)
-    readers = {"cpc": cpc,
+    oni = "\n".join(f"  {bc.season_label(m)}  {y}  27.0  {(1.8 if y % 2 else -1.0):.2f}" for y in YEARS for m in range(1, 13))
+    readers = {"cpc": cpc, "oni": lambda: " SEAS  YR   TOTAL   ANOM\n" + oni,
                "rmm": lambda dates: (w["r1"][[pos[d] for d in dates]], w["r2"][[pos[d] for d in dates]]),
                "aam": lambda dates: (w["sig"], {"slope": 1.0, "offset": 0.0}),
                "bering": lambda dates: (w["z"], sd, []),
@@ -135,10 +136,13 @@ def test_end_to_end_recovers_planted_signals():
         cells = np.array([int(c, 16) >> (3 - k) & 1 for c in index["cells"] for k in range(4)][:g["nrows"] * g["ncols"]], bool)
         east = w["east"].ravel()[cells]
 
-        def field(prod, month, cat, win, name):
-            doc = json.load(open(os.path.join(out, f"{prod}_{month:02d}.json")))
+        def field(prod, month, cat, win, name, enso="all", amp="a10"):
+            doc = json.load(open(os.path.join(out, f"{prod}_{month:02d}_{enso}_{amp}.json")))
             c = doc["cats"][cat]
-            return c, np.array([np.nan if v is None else v for v in c[name][win]], float)
+            if c.get("few"):
+                return c, None
+            sc, off = doc["enc"][name]
+            return c, bc.unpack(c[name][win], sc, off) * (10 if name == "t" else 1)
 
         c, t = field("mjo", 1, 4, 1, "t")                 # phase 5, days 5-9, DJF
         assert np.nanmean(t[east]) / 10 > 1.8, np.nanmean(t[east]) / 10
@@ -157,12 +161,24 @@ def test_end_to_end_recovers_planted_signals():
         assert abs(np.nanmean(tr[east])) / 10 < 1.5
 
         c, p = field("tr", 8, 0, 1, "p")                  # typhoon, days 6-10: wet east
-        if not c.get("few"):
+        if p is not None:
             assert np.nanmean(p[east]) > 160
-        doc = json.load(open(os.path.join(out, "gwo_01.json")))
+        doc = json.load(open(os.path.join(out, "gwo_01_all_a10.json")))
         assert sum(c["n"] for c in doc["cats"]) > 0
-        size = os.path.getsize(os.path.join(out, "mjo_01.json"))
-        assert size < 600_000, size
+        size = os.path.getsize(os.path.join(out, "mjo_01_all_a10.json"))
+        assert size < 300_000, size
+        # ENSO split: odd years are strong El Nino, even years La Nina (fake ONI)
+        el = json.load(open(os.path.join(out, "mjo_01_seln_a10.json")))["cats"][4]
+        la = json.load(open(os.path.join(out, "mjo_01_lan_a10.json")))["cats"][4]
+        allc = json.load(open(os.path.join(out, "mjo_01_all_a10.json")))["cats"][4]
+        assert el["n"] + la["n"] == allc["n"] and el["n"] > 0 and la["n"] > 0
+        assert json.load(open(os.path.join(out, "mjo_01_neu_a10.json")))["cats"][4]["n"] == 0
+        # stronger threshold -> subset (fake MJO amplitude is 1.6 everywhere)
+        assert json.load(open(os.path.join(out, "mjo_01_all_a15.json")))["cats"][4]["n"] == allc["n"]
+        assert json.load(open(os.path.join(out, "bsr_01_all_a15.json")))["cats"][0]["n"] < \
+            json.load(open(os.path.join(out, "bsr_01_all_a10.json")))["cats"][0]["n"]
+        assert set(index["products"]["tr"]["amps"]) == {1.0} and index["version"] == 2
+        assert not os.path.exists(out.rstrip("/") + ".new")
 
 
 # ---- readers against fake OPeNDAP datasets (layout of the PSL files) ---------------
@@ -270,9 +286,28 @@ def test_rmm_history_runs(monkeypatch):
         return 230 + 20 * np.sin(2 * np.pi * (k / 45.0 - np.arange(144)[None, None, :] / 144.0)) * np.ones((1, neq, 1))
     monkeypatch.setattr(ra, "read_levels", read_levels)
     monkeypatch.setattr(ra, "read_olr_eq", read_olr)
+    monkeypatch.setattr(ra, "olr_dates", lambda: {dt.date(2001, 1, 1) + dt.timedelta(days=i) for i in range(700)})
     rng = np.random.default_rng(0)
     clim = {"eq_olr_mean": np.full((366, 144), 230.0), "eq_u850_mean": np.zeros((366, 144)), "eq_u200_mean": np.zeros((366, 144)),
-            "rmm_eofs": rng.normal(size=(2, 432)), "rmm_norms": np.ones(3), "rmm_pcstd": np.ones(2)}
+            "rmm_eofs": rng.normal(size=(2, 432)) / np.sqrt(432), "rmm_norms": np.array([10.0, 3.0, 3.0]), "rmm_pcstd": np.ones(2)}
     dates = [dt.date(2001, 1, 1) + dt.timedelta(days=i) for i in range(730)]
     r1, r2 = bc.rmm_history(clim, years, dates)
-    assert np.isnan(r1[:120]).all() and np.isfinite(r1[130:]).all() and np.nanstd(r1) > 0
+    amp = np.hypot(r1, r2)
+    assert np.isnan(r1[:120]).all() and np.isfinite(r1[130:700]).all() and np.isnan(r1[700:]).all()
+    assert 0.2 < np.nanmedian(amp) < 6
+
+
+def test_pack_oni_and_detrend():
+    a = np.array([1.23, -4.5, np.nan, 30.0])
+    b = bc.unpack(bc.pack(a, 5), 5)
+    assert abs(b[0] - 1.2) < 1e-9 and b[1] == -4.6 or abs(b[1] + 4.5) < 0.11
+    assert np.isnan(b[2]) and abs(b[3] - 25.4) < 1e-9             # clipped at +127/5
+    p = bc.unpack(bc.pack([100, 250, 0, 400], 0.5, 100, -50, 127), 0.5, 100)
+    assert list(p) == [100, 250, 0, 354]
+    text = " SEAS  YR   TOTAL   ANOM\n  NDJ  1997  29.1   2.40\n  DJF  1998  28.9   2.20\n  JJA  2010  25.9  -1.05\n"
+    oni = bc.parse_oni(text)
+    assert oni[(1997, 12)] == 2.4 and oni[(1998, 1)] == 2.2 and oni[(2010, 7)] == -1.05
+    dates = [dt.date(1997, 12, 5), dt.date(1998, 1, 9), dt.date(2010, 7, 1), dt.date(2005, 3, 3)]
+    m, v = bc.enso_masks(dates, oni)
+    assert list(m["seln"]) == [True, True, False, False] and list(m["lan"]) == [False, False, True, False]
+    assert list(m["neu"]) == [False] * 4 and m["all"].all()
