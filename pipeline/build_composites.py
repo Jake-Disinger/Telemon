@@ -2,7 +2,7 @@
 """US temperature and precipitation composites for the MJO, GWO, Bering Sea Rule and
 Typhoon Rule (run once by the Setup workflow; about 20-40 minutes the first time).
 
-For every signal we collect the 1991-2020 days on which it occurred, then average what
+For every signal we collect the 1979-2025 days on which it occurred, then average what
 the contiguous US did over the following days:
 
   * MJO  - Wheeler-Hendon RMM phase 1-8 with amplitude >= 1, computed from the same
@@ -19,19 +19,26 @@ US data: CPC Global Unified daily temperature (tmax/tmin) and precipitation, 0.5
 sampled every 1 deg over 24-50N, 126-66W, through the PSL OPeNDAP server.
 
 Each composite is done for 12 overlapping 3-month seasons and a few lead windows (mean
-of days a..b after the signal day). Stored per grid cell: mean temperature anomaly (F),
+of days a..b after the signal day), for six ENSO subsets (all years, La Nina, strong La Nina,
+neutral, El Nino, strong El Nino by CPC's Oceanic Nino Index for the season of the signal
+day) and, for the MJO, GWO and Bering index, two amplitude thresholds (>= 1 and >= 1.5).
+Temperature anomalies are taken from a trend-adjusted normal (linear trend removed at
+each grid point), so early and late years are comparable. Stored per grid cell: mean temperature anomaly (F),
 % of cases warmer than normal, precipitation as % of normal, and a significance flag
 (t-test with one degree of freedom per separate event). Regional lag curves (0-30 days)
 are stored for a handful of regions. Output: <data_dir>/composites/*.json
+(fields are packed as base64 int8 to keep the ~600 files small).
 
   python build_composites.py --climatology climatology.npz --out ../web/data/composites
 """
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import json
 import logging
 import os
+import shutil
 import sys
 import warnings
 
@@ -60,6 +67,13 @@ BERING = dict(lat=(50.0, 65.0), lon=(165.0, 200.0))
 AAM_LEVELS = [850, 700, 500, 300, 250, 200, 100, 50]    # same as the live AAM index
 GWO_TEND = 1.2e25 / 1.4e19 / 86400.0                     # same constant as web/js/app.js
 LAGS = 30
+VERSION = 2
+ONI_URL = "https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt"
+# ENSO subsets by the ONI of the 3-month season centered on the signal day's month
+ENSO = [("all", "All years", None, None), ("lan", "La Niña (ONI ≤ −0.5)", None, -0.5),
+        ("slan", "Strong La Niña (ONI ≤ −1.5)", None, -1.5), ("neu", "Neutral (−0.5 < ONI < 0.5)", -0.5, 0.5),
+        ("eln", "El Niño (ONI ≥ 0.5)", 0.5, None), ("seln", "Strong El Niño (ONI ≥ 1.5)", 1.5, None)]
+AMPS = {"mjo": [1.0, 1.5], "gwo": [1.0, 1.5], "bsr": [1.0, 1.5], "tr": [1.0]}
 
 # (key, name, (lat_s, lat_n), (lon_w, lon_e) in degrees west-negative)
 REGIONS = [
@@ -77,13 +91,13 @@ REGIONS = [
 PRODUCTS = {
     "mjo": {"name": "MJO", "cats": [f"Phase {p}" for p in range(1, 9)],
             "windows": [[0, 4], [5, 9], [10, 14], [15, 19]],
-            "rule": "RMM phase with amplitude >= 1"},
+            "rule": "RMM phase with amplitude at or above the chosen threshold"},
     "gwo": {"name": "GWO", "cats": [f"Phase {p}" for p in range(1, 9)],
             "windows": [[0, 4], [5, 9], [10, 14], [15, 19]],
-            "rule": "GWO phase with amplitude >= 1"},
+            "rule": "GWO phase with amplitude at or above the chosen threshold"},
     "bsr": {"name": "Bering Sea Rule", "cats": ["Bering trough", "Bering ridge"],
             "windows": [[0, 4], [12, 16], [17, 21], [22, 26]],
-            "rule": "Bering Sea 500 hPa anomaly <= -1 sigma (trough) or >= +1 sigma (ridge)"},
+            "rule": "Bering Sea 500 hPa anomaly at least the chosen number of sigma below (trough) or above (ridge) normal"},
     "tr": {"name": "Typhoon Rule", "cats": ["Recurving typhoon near Japan"],
            "windows": [[1, 5], [6, 10], [11, 15]],
            "rule": "typhoon (>= 64 kt) recurving near Japan; day 0 = recurvature"},
@@ -198,6 +212,18 @@ def bits_hex(mask):
     return "".join("0123456789abcdef"[v] for v in vals)
 
 
+def pack(a, scale=1.0, offset=0.0, lo=-127, hi=127):
+    """float array -> base64 of int8 (round((a - offset) * scale)), -128 = missing."""
+    a = (np.asarray(a, float) - offset) * scale
+    q = np.where(np.isfinite(a), np.clip(np.round(a), lo, hi), -128).astype(np.int8)
+    return base64.b64encode(q.tobytes()).decode("ascii")
+
+
+def unpack(s, scale=1.0, offset=0.0):
+    q = np.frombuffer(base64.b64decode(s), dtype=np.int8).astype(float)
+    return np.where(q == -128, np.nan, q / scale + offset)
+
+
 def ints(a, scale=1.0, lo=None, hi=None):
     a = np.asarray(a, float) * scale
     if lo is not None or hi is not None:
@@ -275,6 +301,8 @@ def read_u_zonal_mean(year):
     for s, e in _runs(li_sorted):
         blk = np.ma.filled(v[:, s:e, ::2, ::4].astype(float), np.nan)
         blk = np.where(np.abs(blk) < 200, blk, np.nan)
+        zero = (blk == 0).mean(axis=(2, 3)) > 0.01                  # truncated download -> zeros
+        blk[zero] = np.nan
         for k, lev in enumerate(range(s, e)):
             parts[lev] = np.nanmean(blk[:, k], axis=-1)          # (t, 37)
     ds.close()
@@ -326,6 +354,15 @@ def rmm_history(clim, years, dates):
         u850.append((u[:, 0] * w[None, :, None]).sum(1) / w.sum())
         u200.append((u[:, 1] * w[None, :, None]).sum(1) / w.sum())
     u850, u200 = np.concatenate(u850), np.concatenate(u200)
+    # use only days the OLR record covers (it may end before the last year requested)
+    have = getattr(ra, "olr_dates", None)
+    have = have() if have else None
+    if have is not None:
+        keep = np.array([t.date() in have for t in tsu])
+        if not keep.all():
+            log.warning("OLR missing for %d of %d days; those days get no MJO phase", (~keep).sum(), keep.size)
+            tsu = [t for t, k in zip(tsu, keep) if k]
+            u850, u200 = u850[keep], u200[keep]
     olr_eq = ra.read_olr_eq([t.date() for t in tsu], eqs)
     olr = (olr_eq * w[None, :, None]).sum(1) / w.sum()
     ks = np.array([cal_index(t) for t in tsu])
@@ -346,6 +383,14 @@ def rmm_history(clim, years, dates):
         if j is not None:
             out1[i], out2[i] = r1[j], r2[j]
     amp = np.hypot(out1, out2)
+    wild = amp > 6
+    yrs = np.array([d.year for d in dates])
+    bad, _ = bad_years_by_spread(yrs, amp - np.nanmedian(amp))
+    drop = wild | np.isin(yrs, bad)
+    if drop.any():
+        log.warning("RMM: dropping %d days with implausible values (years %s)", drop.sum(), bad or "none")
+        out1[drop] = np.nan; out2[drop] = np.nan
+        amp = np.hypot(out1, out2)
     log.info("RMM history: %d days, mean amplitude %.2f, %.0f%% of days >= 1",
              np.isfinite(amp).sum(), np.nanmean(amp), 100 * np.nanmean(amp >= 1))
     return out1, out2
@@ -359,6 +404,7 @@ def aam_history(clim, years, dates, read=read_u_zonal_mean):
     for y in years:
         ts, lat, ub = read(y)
         m = aam_from_ubar(ub, lat, AAM_LEVELS)
+        m[np.isnan(ub).any(axis=(1, 2))] = np.nan
         for d, v in zip(ts, m):
             if d in pos:
                 aam[pos[d]] = v
@@ -376,6 +422,10 @@ def aam_history(clim, years, dates, read=read_u_zonal_mean):
     names = [str(n) for n in clim["idx_names"]]
     sd = float(clim["idx_sd"][names.index("aam")])
     sig = (aam - full[ks]) / sd
+    wild = np.abs(sig) > 6
+    if wild.any():
+        log.warning("AAM: dropping %d days with implausible values (|anomaly| > 6 sigma)", wild.sum())
+        sig[wild] = np.nan
     bad, _ = bad_years_by_spread(np.array([d.year for d in dates]), sig)
     if bad:
         log.warning("AAM: excluding years with implausible values: %s", bad)
@@ -421,6 +471,10 @@ def bering_history(clim, years, dates, read=None, monthly=None):
         log.warning("Bering index: excluding years whose daily heights look corrupted: %s", bad)
         anom[np.isin(yrs, bad)] = np.nan
     ks = np.array([cal_index(d) for d in dates])
+    wild = np.abs(anom) > 600                                      # m; real box anomalies stay well below
+    if wild.any():
+        log.warning("Bering index: dropping %d days with implausible heights", wild.sum())
+        anom[wild] = np.nan
     var = doy_climo(anom[:, None] ** 2, ks, 3)[:, 0]
     sd = np.sqrt(np.maximum(var, 1.0))
     log.info("Bering index: %d valid days, sd %.0f-%.0f m through the year", np.isfinite(anom).sum(), sd.min(), sd.max())
@@ -459,6 +513,37 @@ def typhoon_events(years, text=None):
     return out
 
 
+def parse_oni(text):
+    """CPC oni.ascii.txt -> {(year, center_month): ONI}. YR is the year of the center month."""
+    out = {}
+    labels = {season_label(m): m for m in range(1, 13)}
+    for line in text.splitlines():
+        p = line.split()
+        if len(p) >= 4 and p[0] in labels:
+            try:
+                out[(int(p[1]), labels[p[0]])] = float(p[3])
+            except ValueError:
+                pass
+    return out
+
+
+def enso_masks(dates, oni):
+    """ENSO subset key -> bool array over dates (days without an ONI value are only in 'all')."""
+    v = np.array([oni.get((d.year, d.month), np.nan) for d in dates])
+    out = {}
+    for key, _, lo, hi in ENSO:
+        if key == "all":
+            out[key] = np.ones(len(dates), bool)
+            continue
+        m = np.isfinite(v)
+        if lo is not None:
+            m &= v >= lo
+        if hi is not None:
+            m &= v <= hi
+        out[key] = m
+    return out, v
+
+
 # ---------------------------------------------------------------------------
 class USData:
     """Daily US temperature anomaly (F) and precipitation on land cells."""
@@ -470,7 +555,16 @@ class USData:
         self.cells = np.where(valid.ravel())[0]
         T = tavg.reshape(len(dates), -1)[:, self.cells]
         P = precip.reshape(len(dates), -1)[:, self.cells]
-        self.T = (T - doy_climo(T, ks, 3)[ks]) * 1.8
+        A = (T - doy_climo(T, ks, 3)[ks]) * 1.8
+        # remove the linear trend at each cell (anomalies from a trend-adjusted normal)
+        x = (np.array([(d - dates[0]).days for d in dates], float) / 3652.5)[:, None]
+        good = np.isfinite(A)
+        xm = np.where(good, x, 0).sum(0) / np.maximum(good.sum(0), 1)
+        am = np.nansum(A, 0) / np.maximum(good.sum(0), 1)
+        dx = np.where(good, x - xm, 0)
+        slope = (dx * np.where(good, A - am, 0)).sum(0) / np.maximum((dx ** 2).sum(0), 1e-9)
+        self.T = A - am - slope * (x - xm)
+        self.trend = float(np.nanmean(slope))                  # F per decade, US average
         self.P = P
         self.Pc = np.maximum(doy_climo(P, ks, 4)[ks], 0.0)
         self.shape = (nr, nc)
@@ -484,7 +578,8 @@ class USData:
         self.R = np.stack([np.nanmean(self.T[:, self.region_cells[k]], 1) if self.region_cells[k].size else
                            np.full(len(dates), np.nan) for k, *_ in REGIONS], 1)
         self.R5 = window_mean(self.R, -2, 2)
-        log.info("US data: %d land cells, %d days; temperature anomaly sd %.1f F", self.cells.size, len(dates), np.nanstd(self.T))
+        log.info("US data: %d land cells, %d days; temperature anomaly sd %.1f F; trend removed %+.2f F/decade",
+                 self.cells.size, len(dates), np.nanstd(self.T), self.trend)
 
     def grid(self, v):
         G = np.full(self.shape[0] * self.shape[1], np.nan)
@@ -495,31 +590,45 @@ class USData:
         return G.ravel()[self.cells]
 
 
-def composite_set(us, sig_days, cat_of_day, windows, months, n_cats):
-    """sig_days: indices of days with a signal; cat_of_day: category (0..n_cats-1) for each.
-    Returns per season (12) a list per category of composite dicts."""
-    month = np.array([d.month for d in us.dates])
-    Tw = {tuple(w): window_mean(us.T, *w) for w in windows}
-    Pw = {tuple(w): window_mean(us.P, *w) for w in windows}
-    Pcw = {tuple(w): window_mean(us.Pc, *w) for w in windows}
+class Windows:
+    """Pre-computed window means of temperature and precipitation for a product."""
+    def __init__(self, us, windows):
+        self.Tw = {tuple(w): window_mean(us.T, *w).astype(np.float32) for w in windows}
+        self.Pw = {tuple(w): window_mean(us.P, *w).astype(np.float32) for w in windows}
+        self.Pcw = {tuple(w): window_mean(us.Pc, *w).astype(np.float32) for w in windows}
+        self.month = np.array([d.month for d in us.dates])
+
+
+def composite_set(us, W, sig_days, cat_of_day, windows, months, n_cats):
+    """sig_days: indices of signal days; cat_of_day: category (0..n_cats-1) for each.
+    Returns {month: [composite per category]}."""
+    sig_days, cat_of_day = np.asarray(sig_days, int), np.asarray(cat_of_day, int)
     out = {}
     for m in months:
-        smon = {(m - 2) % 12 + 1, m, m % 12 + 1}
-        cats = []
-        for c in range(n_cats):
-            days = np.array([d for d, k in zip(sig_days, cat_of_day) if k == c and month[d] in smon], int)
-            cats.append(one_composite(us, days, windows, Tw, Pw, Pcw))
-        out[m] = cats
+        smon = [(m - 2) % 12 + 1, m, m % 12 + 1]
+        inseason = np.isin(W.month[sig_days], smon) if sig_days.size else np.zeros(0, bool)
+        out[m] = [one_composite(us, sig_days[inseason & (cat_of_day == c)], windows, W) for c in range(n_cats)]
     return out
 
 
-def one_composite(us, days, windows, Tw, Pw, Pcw, min_events=4):
+def one_composite(us, days, windows, W, min_events=4):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN cells (ocean, gaps)
-        return _one_composite(us, days, windows, Tw, Pw, Pcw, min_events)
+        return _one_composite(us, days, windows, W, min_events)
 
 
-def _one_composite(us, days, windows, Tw, Pw, Pcw, min_events):
+def _event_tstat(X, groups, n_ev):
+    """t statistic of the mean with one degree of freedom per event (events averaged first)."""
+    ok = np.isfinite(X)
+    s = np.zeros((n_ev,) + X.shape[1:]); n = np.zeros_like(s)
+    np.add.at(s, groups, np.where(ok, X, 0.0)); np.add.at(n, groups, ok)
+    ev = np.where(n > 0, s / np.maximum(n, 1), np.nan)
+    sd = np.nanstd(ev, 0, ddof=1)
+    return np.nanmean(ev, 0) / (sd / np.sqrt(np.isfinite(ev).sum(0).clip(1)))
+
+
+def _one_composite(us, days, windows, W, min_events):
+    days = np.asarray(days, int)
     groups = event_groups(days)
     n_ev = int(groups.max() + 1) if days.size else 0
     res = {"n": int(days.size), "events": n_ev}
@@ -529,48 +638,48 @@ def _one_composite(us, days, windows, Tw, Pw, Pcw, min_events):
     t_list, w_list, p_list, ts_list, ps_list = [], [], [], [], []
     for w in windows:
         w = tuple(w)
-        T = Tw[w][days]; P = Pw[w][days]; Pc = Pcw[w][days]
+        T = W.Tw[w][days]; P = W.Pw[w][days]; Pc = W.Pcw[w][days]
         ok = np.isfinite(T)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            tm = np.nanmean(T, 0)
-            warm = 100.0 * (np.where(ok, T > 0, False).sum(0) / np.maximum(ok.sum(0), 1))
-            pm, pcm = np.nanmean(P, 0), np.nanmean(Pc, 0)
-            pct = np.where(pcm > 0.3, 100.0 * pm / pcm, np.nan)        # skip very dry climates
-            # one degree of freedom per event: average within events first
-            def tstat(X):
-                ev = np.array([np.nanmean(X[groups == g], 0) for g in range(n_ev)])
-                sd = np.nanstd(ev, 0, ddof=1)
-                return np.nanmean(ev, 0) / (sd / np.sqrt(n_ev))
-            tt = tstat(T); tp = tstat(P - Pc)
-        t_list.append(ints(us.ungrid(smooth121(us.grid(tm))), 10))
-        w_list.append(ints(us.ungrid(smooth121(us.grid(warm))), 1, 0, 100))
-        p_list.append(ints(us.ungrid(smooth121(us.grid(pct))), 1, 0, 400))
+        tm = np.nanmean(T, 0)
+        warm = 100.0 * (np.where(ok, T > 0, False).sum(0) / np.maximum(ok.sum(0), 1))
+        warm[ok.sum(0) == 0] = np.nan
+        pm, pcm = np.nanmean(P, 0), np.nanmean(Pc, 0)
+        pct = np.where(pcm > 0.3, 100.0 * pm / pcm, np.nan)        # skip very dry climates
+        tt = _event_tstat(T, groups, n_ev); tp = _event_tstat(P - Pc, groups, n_ev)
+        t_list.append(pack(us.ungrid(smooth121(us.grid(tm))), 5))                  # 0.2 F steps
+        w_list.append(pack(us.ungrid(smooth121(us.grid(warm))), 1, 0, 0, 100))
+        p_list.append(pack(us.ungrid(smooth121(us.grid(pct))), 0.5, 100, -50, 127))  # 2% steps
         ts_list.append(bits_hex(np.abs(tt) >= 2.0))
         ps_list.append(bits_hex(np.abs(tp) >= 2.0))
     res.update(t=t_list, w=w_list, p=p_list, ts=ts_list, ps=ps_list)
     # regional lag curves of the 5-day mean temperature anomaly
-    curves = {}
     N = len(us.dates)
+    curves = {}
+    L = np.arange(LAGS + 1)
+    dd = days[:, None] + L[None, :]
+    valid = dd < N
     for r, (key, *_) in enumerate(REGIONS):
-        tm, wm = [], []
-        for L in range(LAGS + 1):
-            dd = days + L
-            v = us.R5[dd[dd < N], r]
-            v = v[np.isfinite(v)]
-            tm.append(np.mean(v) if v.size else np.nan)
-            wm.append(100.0 * np.mean(v > 0) if v.size else np.nan)
+        v = np.where(valid, us.R5[np.minimum(dd, N - 1), r], np.nan)
+        cnt = np.isfinite(v).sum(0)
+        tm = np.where(cnt > 0, np.nansum(v, 0) / np.maximum(cnt, 1), np.nan)
+        wm = np.where(cnt > 0, 100.0 * (np.nan_to_num(v, nan=-1e9) > 0).sum(0) / np.maximum(cnt, 1), np.nan)
         curves[key] = {"t": ints(tm, 10), "w": ints(wm, 1)}
     res["curves"] = curves
     return res
 
 
-def write_product(out_dir, key, comps, meta_cats):
+def amp_key(a):
+    return "a" + str(int(round(a * 10)))
+
+
+def write_product(out_dir, key, comps, meta_cats, enso_key, amp):
     os.makedirs(out_dir, exist_ok=True)
     summary = {}
     for m, cats in comps.items():
-        doc = {"product": key, "season": season_label(m), "month": m,
+        doc = {"product": key, "season": season_label(m), "month": m, "enso": enso_key, "amp": amp,
+               "enc": {"t": [5, 0], "w": [1, 0], "p": [0.5, 100]},
                "cats": [dict(c, label=meta_cats[i]) for i, c in enumerate(cats)]}
-        path = os.path.join(out_dir, f"{key}_{m:02d}.json")
+        path = os.path.join(out_dir, f"{key}_{m:02d}_{enso_key}_{amp_key(amp)}.json")
         with open(path, "w") as f:
             json.dump(doc, f, separators=(",", ":"))
         summary[m] = [[c["n"], c["events"]] for c in cats]
@@ -601,8 +710,24 @@ def build(clim, years, out_dir, readers):
         log.info("%s: %.1f%% of values present", var, 100 * np.isfinite(A).mean())
     us = USData(dates, lats, lons, (arrays["tmax"] + arrays["tmin"]) / 2.0, arrays["precip"])
     del arrays
+
+    # ---- ENSO classes from CPC's Oceanic Nino Index
+    try:
+        oni = parse_oni(readers["oni"]())
+        masks, oni_day = enso_masks(dates, oni)
+        enso_keys = [e[0] for e in ENSO]
+        log.info("ONI: %d seasons; signal-day share: %s", len(oni),
+                 ", ".join(f"{k} {100 * masks[k].mean():.0f}%" for k in enso_keys if k != "all"))
+    except Exception:                                              # noqa: BLE001
+        log.exception("ONI unavailable; building the all-years composites only")
+        masks, enso_keys = {"all": np.ones(len(dates), bool)}, ["all"]
+
+    tmp = out_dir.rstrip("/") + ".new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
     months = range(1, 13)
     index = {
+        "version": VERSION,
         "built": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
         "period": [years[0], years[-1]],
         "grid": {"lat_n": float(lats[0]), "lon_w": float(lons[0]), "res": float(abs(lats[1] - lats[0])),
@@ -611,8 +736,12 @@ def build(clim, years, out_dir, readers):
         "regions": [{"key": k, "name": n, "lat": list(la), "lon": [lo[0] % 360, lo[1] % 360]} for k, n, la, lo in REGIONS],
         "seasons": [{"m": m, "label": season_label(m)} for m in months],
         "lags": LAGS,
+        "enso": [{"key": k, "label": lab} for k, lab, *_ in ENSO if k in enso_keys],
+        "trend_f_per_decade": round(us.trend, 2),
+        "files": "{product}_{MM}_{enso}_{amp}.json",
         "sources": {
             "us": "CPC Global Unified daily temperature and precipitation (0.5 deg, sampled every 1 deg), via NOAA PSL",
+            "enso": "CPC Oceanic Nino Index (ERSSTv5)",
             "mjo": "RMM index recomputed from NCEP/NCAR Reanalysis-1 winds and NOAA interpolated OLR (same EOFs as the live index)",
             "gwo": "Global relative AAM from NCEP/NCAR Reanalysis-1 daily zonal wind, 850-50 hPa",
             "bsr": "NCEP/NCAR Reanalysis-1 daily 500 hPa heights",
@@ -620,13 +749,21 @@ def build(clim, years, out_dir, readers):
         "products": {},
     }
 
-    def add(key, sig_days, cats_of_day, extra=None):
+    def add(key, amp_of_day, sig_any, cats_of_day, extra=None):
+        """amp_of_day: signal strength per day (NaN = none); sig_any: indices where >= 1."""
         P = PRODUCTS[key]
-        comps = composite_set(us, sig_days, cats_of_day, P["windows"], months, len(P["cats"]))
-        counts = write_product(out_dir, key, comps, P["cats"])
-        index["products"][key] = dict({"name": P["name"], "cats": P["cats"], "windows": P["windows"],
-                                       "rule": P["rule"], "counts": {str(m): v for m, v in counts.items()}}, **(extra or {}))
-        log.info("%s composites written (%d signal days)", key, len(sig_days))
+        W = Windows(us, P["windows"])
+        counts = {}
+        for a in AMPS[key]:
+            for e in enso_keys:
+                d = sig_any[(amp_of_day[sig_any] >= a) & masks[e][sig_any]]
+                c = cats_of_day[np.searchsorted(sig_any, d)]
+                comps = composite_set(us, W, d, c, P["windows"], months, len(P["cats"]))
+                counts[f"{e}_{amp_key(a)}"] = write_product(tmp, key, comps, P["cats"], e, a)
+        index["products"][key] = dict({"name": P["name"], "cats": P["cats"], "windows": P["windows"], "rule": P["rule"],
+                                       "amps": AMPS[key], "counts": counts}, **(extra or {}))
+        del W
+        log.info("%s composites written (%d signal days at the lowest threshold)", key, len(sig_any))
 
     done = []
     for key, fn in (("mjo", lambda: readers["rmm"](dates)), ("gwo", lambda: readers["aam"](dates)),
@@ -637,29 +774,37 @@ def build(clim, years, out_dir, readers):
                 amp = np.hypot(r1, r2)
                 ph = mjo_phase(np.nan_to_num(r1), np.nan_to_num(r2))
                 d = np.where(np.isfinite(amp) & (amp >= 1))[0]
-                add("mjo", d, ph[d] - 1)
+                add("mjo", amp, d, ph[d] - 1)
             elif key == "gwo":
                 sig, fit = fn()
                 x, y = gwo_xy(sig)
                 amp = np.hypot(x, y)
                 ph = gwo_phase(np.nan_to_num(x), np.nan_to_num(y))
                 d = np.where(np.isfinite(amp) & (amp >= 1))[0]
-                add("gwo", d, ph[d] - 1, {"aam_fit": fit})
+                add("gwo", amp, d, ph[d] - 1, {"aam_fit": fit})
             elif key == "bsr":
                 z, sd, bad = fn()
                 d = np.where(np.isfinite(z) & (np.abs(z) >= 1))[0]
-                add("bsr", d, np.where(z[d] <= -1, 0, 1),
+                add("bsr", np.abs(z), d, np.where(z[d] <= -1, 0, 1),
                     {"box": BERING, "sd": [round(float(v), 1) for v in sd], "excluded_years": bad})
             else:
                 ev = fn()
-                d = np.array([pos[e[0]] for e in ev if e[0] in pos], int)
-                add("tr", d, np.zeros(d.size, int), {"events": [[e[0].isoformat(), e[1]] for e in ev]})
+                d = np.array(sorted({pos[e[0]] for e in ev if e[0] in pos}), int)
+                strength = np.full(len(dates), np.nan); strength[d] = 1.0
+                add("tr", strength, d, np.zeros(d.size, int), {"events": [[e[0].isoformat(), e[1]] for e in ev]})
             done.append(key)
         except Exception:                                      # noqa: BLE001
             log.exception("%s composites failed; the others continue", key)
-    with open(os.path.join(out_dir, "index.json"), "w") as f:
+    if not done:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return done
+    with open(os.path.join(tmp, "index.json"), "w") as f:
         json.dump(index, f, separators=(",", ":"))
-    log.info("composites done: %s", ", ".join(done) or "none")
+    shutil.rmtree(out_dir, ignore_errors=True)               # swap in the complete new set
+    os.replace(tmp, out_dir)
+    nfiles = len(os.listdir(out_dir))
+    size = sum(os.path.getsize(os.path.join(out_dir, f)) for f in os.listdir(out_dir)) / 1e6
+    log.info("composites done: %s (%d files, %.0f MB)", ", ".join(done), nfiles, size)
     return done
 
 
@@ -667,15 +812,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--climatology", default=os.environ.get("TELE_CLIMATOLOGY", os.path.join(HERE, "climatology.npz")))
     ap.add_argument("--out", default=os.path.join(os.environ.get("TELE_DATA_DIR", os.path.join(HERE, "..", "web", "data")), "composites"))
-    ap.add_argument("--start", type=int, default=None)
-    ap.add_argument("--end", type=int, default=None)
+    ap.add_argument("--start", type=int, default=1979)
+    ap.add_argument("--end", type=int, default=dt.date.today().year - 1)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     clim = dict(np.load(a.climatology, allow_pickle=False))
-    p0, p1 = (int(v) for v in clim.get("period", [1991, 2020]))
-    years = list(range(a.start or p0, (a.end or p1) + 1))
+    years = list(range(a.start, a.end + 1))
+    log.info("composite years %d-%d", years[0], years[-1])
     readers = {
         "cpc": read_cpc,
+        "oni": lambda: fetch_text(ONI_URL, "oni.txt"),
         "rmm": lambda dates: rmm_history(clim, years, dates),
         "aam": lambda dates: aam_history(clim, years, dates),
         "bering": lambda dates: bering_history(clim, years, dates, monthly=official_bering_monthly(years)),
