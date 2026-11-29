@@ -25,11 +25,28 @@
     if (!indexP) indexP = ctx.getJSON("composites/index.json", true).catch(() => null);
     return indexP;
   }
-  function getFile(ctx, prod, m) {
-    const k = `${prod}_${pad2(m)}`;
-    if (!files[k]) files[k] = ctx.getJSON(`composites/${k}.json`).catch(() => null);
+  const ampKey = a => "a" + Math.round(a * 10);
+  function getFile(ctx, prod, m, enso, amp) {
+    const k = `${prod}_${pad2(m)}_${enso}_${ampKey(amp)}`;
+    if (!files[k]) files[k] = ctx.getJSON(`composites/${k}.json`).then(decodeFile).catch(() => null);
     return files[k];
   }
+  // fields are base64 int8 (value = q / scale + offset, -128 = missing) -> arrays with null
+  function unpack(b64, scale, offset) {
+    const bin = atob(b64), out = new Array(bin.length);
+    for (let i = 0; i < bin.length; i++) { let q = bin.charCodeAt(i); if (q > 127) q -= 256; out[i] = q === -128 ? null : q / scale + offset; }
+    return out;
+  }
+  function decodeFile(doc) {
+    if (!doc || !doc.enc) return doc;
+    for (const c of doc.cats) for (const k of ["t", "w", "p"]) if (c[k]) {
+      const [sc, off] = doc.enc[k], mult = k === "t" ? 10 : 1;      // temperature kept in tenths, as before
+      c[k] = c[k].map(b => unpack(b, sc, off).map(v => v == null ? null : v * mult));
+    }
+    return doc;
+  }
+  let ensoP = null;
+  function getEnso(ctx) { if (!ensoP) ensoP = ctx.getJSON("enso.json", true).catch(() => null); return ensoP; }
   // day index 0..365 on a leap-year calendar (matches the pipeline's cal_index)
   function doyIndex(t) { const d = new Date(t); return Math.round((Date.UTC(2000, d.getUTCMonth(), d.getUTCDate()) - Date.UTC(2000, 0, 1)) / DAY); }
 
@@ -106,7 +123,8 @@
     bsr: [], tr: []
   };
   function methodHtml(ix) {
-    return `<p><b>How these are made.</b> For every day from ${ix.period[0]}–${ix.period[1]} on which the signal occurred in the selected 3-month season, the page averages what the contiguous US did over the chosen days afterwards. Temperature is the departure from the ${ix.period[0]}–${ix.period[1]} daily normal (°F); "% of cases" is the share of signal days followed by above-normal temperature (50% = no tendency); precipitation is the total for the window as a percent of normal (left blank where normal is under 0.3 mm/day). Dots mark where the departure is statistically significant at about 95% (t-test that counts each separate event once). Maps are lightly smoothed; data are CPC Global Unified daily temperature and precipitation on a 1° grid.</p>
+    return `<p><b>How these are made.</b> For every day from ${ix.period[0]}–${ix.period[1]} on which the signal occurred in the selected 3-month season (and, if chosen, ENSO state and minimum amplitude), the page averages what the contiguous US did over the chosen days afterwards. Temperature is the departure from a trend-adjusted ${ix.period[0]}–${ix.period[1]} daily normal (°F; the long-term warming trend is removed at each grid point so early and recent years compare fairly); "% of cases" is the share of signal days followed by above-normal temperature (50% = no tendency); precipitation is the total for the window as a percent of normal (left blank where normal is under 0.3 mm/day). Dots mark where the departure is statistically significant at about 95% (t-test that counts each separate event once). Maps are lightly smoothed; data are CPC Global Unified daily temperature and precipitation on a 1° grid.</p>
+      <p><b>ENSO and amplitude.</b> ENSO subsets use CPC's Oceanic Niño Index for the 3-month season centered on each signal day: La Niña ≤ −0.5, strong La Niña ≤ −1.5, El Niño ≥ +0.5, strong El Niño ≥ +1.5 (the La Niña and El Niño groups include the strong events). The amplitude filter keeps only stronger events (MJO/GWO amplitude, or Bering anomaly in standard deviations). Both make the signal cleaner but the sample smaller — watch the number of events, and treat maps built on fewer than about 15 events as a rough guide.</p>
       <p><b>Use with care.</b> These are averages over many cases. Individual events vary, and ENSO, the NAO/AO or other patterns can overwhelm the signal. Values near 0°F or 50% mean the signal says little for that area.</p>`;
   }
 
@@ -221,7 +239,15 @@
       return;
     }
     const G = gridInfo(ix);
-    const st = saved[prod] = Object.assign({ m: new Date().getUTCMonth() + 1, cat: 0, win: DEFAULT_WIN[prod], field: "t", region: "eky" }, saved[prod] || {});
+    if (ix.version !== 2) {
+      body.innerHTML = `<div class="empty">The US composites are being rebuilt with ENSO and amplitude options. Run the <b>Setup (run once)</b> workflow if it has not run since the update; they appear here when it finishes.</div>`;
+      return;
+    }
+    const ensoNow = await getEnso(ctx);
+    const amps = P.amps || [1];
+    const st = saved[prod] = Object.assign({ m: new Date().getUTCMonth() + 1, cat: 0, win: DEFAULT_WIN[prod], field: "t", region: "eky", enso: "all", amp: amps[0] }, saved[prod] || {});
+    if (!ix.enso.some(e => e.key === st.enso)) st.enso = "all";
+    if (!amps.includes(st.amp)) st.amp = amps[0];
     if (!touched[prod + "m"]) st.m = opt.month || new Date().getUTCMonth() + 1;
     if (!touched[prod + "cat"] && opt.defaultCat != null) st.cat = opt.defaultCat;
     st.cat = Math.min(st.cat, P.cats.length - 1); st.win = Math.min(st.win, P.windows.length - 1);
@@ -235,6 +261,11 @@
         <div class="ctl"><span class="lab">Days after</span><div class="seg impWin"></div></div>
         <div class="ctl"><span class="lab">Show</span><div class="seg impField"></div></div>
       </div>
+      <div class="imp-ctl">
+        <div class="ctl"><span class="lab">ENSO</span><select class="impEnso">${ix.enso.map(e => `<option value="${e.key}">${e.label}</option>`).join("")}</select>
+          ${ensoNow ? `<span class="imp-enso-now">Latest ONI: ${ensoNow.season} ${ensoNow.year} <b>${ensoNow.oni > 0 ? "+" : ""}${ensoNow.oni.toFixed(1)}</b> (${esc(ensoNow.label.replace(/ \(.*\)/, ""))}) <a href="#" class="impEnsoUse">use</a></span>` : ""}</div>
+        <div class="ctl" ${amps.length < 2 ? "hidden" : ""}><span class="lab">${prod === "bsr" ? "Strength" : "Amplitude"}</span><div class="seg impAmp"></div></div>
+      </div>
       ${opt.signals && opt.signals.length ? `<div class="imp-sigs"><div class="lab">Now and in the forecasts — click a cell to show its composite</div><table class="imp-sigtab"></table><div class="tc-muted imp-signote"></div></div>` : ""}
       <div class="imp-grid">
         <div class="chart impMap"></div>
@@ -244,6 +275,10 @@
       <details class="imp-about"><summary>About this signal and how the composites are made</summary><p>${ABOUT[prod]}</p>${methodHtml(ix)}${linksHtml(prod)}</details>`;
     const $ = s => body.querySelector(s);
     $(".impSeason").value = st.m;
+    $(".impEnso").value = st.enso;
+    $(".impEnso").onchange = e => { st.enso = e.target.value; save(); draw(); };
+    const use = body.querySelector(".impEnsoUse");
+    if (use) use.onclick = e => { e.preventDefault(); st.enso = ensoNow.category; $(".impEnso").value = st.enso; save(); draw(); };
     $(".impSeason").onchange = e => { st.m = +e.target.value; touched[prod + "m"] = true; save(); draw(); };
 
     function seg(sel, opts, cur, pick) {
@@ -254,17 +289,20 @@
       seg(".impCat", P.cats.map((c, i) => [i, catShort(i), c]), st.cat, v => { st.cat = v; touched[prod + "cat"] = true; save(); draw(); });
       seg(".impWin", P.windows.map((w, i) => [i, `${w[0]}–${w[1]}`]), st.win, v => { st.win = v; save(); draw(); });
       seg(".impField", [["t", "Temperature"], ["w", "% warm cases"], ["p", "Precipitation"]], st.field, v => { st.field = v; save(); draw(); });
+      if (amps.length > 1) seg(".impAmp", amps.map(a => [a, prod === "bsr" ? `≥ ${a}σ` : `≥ ${a}`]), st.amp, v => { st.amp = v; save(); draw(); });
     }
 
     async function draw() {
       controls();
-      const file = await getFile(ctx, prod, st.m);
+      const file = await getFile(ctx, prod, st.m, st.enso, st.amp);
       const season = ix.seasons.find(s => s.m === st.m).label;
       const c = file && file.cats[st.cat], f = FIELDS[st.field], w = P.windows[st.win];
-      const title = `${P.name} — ${P.cats[st.cat]} · ${season} · days ${w[0]}–${w[1]} after`;
+      const ensoLab = st.enso === "all" ? "" : " · " + ix.enso.find(e => e.key === st.enso).label.replace(/ \(.*\)/, "");
+      const ampLab = amps.length > 1 && st.amp > amps[0] ? ` · ${prod === "bsr" ? "≥ " + st.amp + "σ" : "amp ≥ " + st.amp}` : "";
+      const title = `${P.name} — ${P.cats[st.cat]} · ${season}${ensoLab}${ampLab} · days ${w[0]}–${w[1]} after`;
       if (!c || c.few) {
         usMap($(".impMap"), { title, sub: f.label, field: f, us, home,
-          message: !file ? "Composite file missing" : `Only ${c.events} separate event${c.events === 1 ? "" : "s"} in ${season} — too few to average` });
+          message: !file ? "Composite file missing" : `Only ${c.events} separate event${c.events === 1 ? "" : "s"} — too few to average. Try a wider ENSO group or lower amplitude.` });
         $(".imp-tab").innerHTML = ""; $(".impCurve").innerHTML = ""; $(".imp-sum").textContent = "";
         signals(file);
         return;
@@ -277,7 +315,7 @@
       const at = (k, lat, lon) => { const v = grids[k](lat, lon < 0 ? lon + 360 : lon); return v == null ? null : v; };
       const pt = point || home;
       usMap($(".impMap"), {
-        title, sub: `${f.label} · ${c.n} days in ${c.events} separate events, ${ix.period[0]}–${ix.period[1]}${c.events < 15 ? " · small sample" : ""}`,
+        title, sub: `${f.label} · ${c.n} days in ${c.events} separate events, ${ix.period[0]}–${ix.period[1]}${c.events < 15 ? " · small sample, rough guide only" : ""}`,
         field: f, us, home: pt, sample: grids[st.field], dots,
         hover: (lat, lon) => {
           const t = at("t", lat, lon); if (t == null) return null;
@@ -317,7 +355,7 @@
       if (lo.length) s += `<b>${words[1]}:</b> ${lo.map(desc).join(", ")}. `;
       if (!hi.length && !lo.length) s += f === "p" ? "No region departs much from normal precipitation (all within 90–110%). " : "No strong temperature signal: every region is within ±0.75°F of normal. ";
       s += `<b>${esc(ptRow.r.name)}:</b> ${FIELDS.t.fmt(ptRow.t)}, ${FIELDS.w.fmt(ptRow.w)} of cases warm, precipitation ${FIELDS.p.fmt(ptRow.p)} of normal.`;
-      if (c.events < 15) s += ` <span class="warn">Only ${c.events} separate events in ${season} — treat as a rough guide.</span>`;
+      if (c.events < 15) s += ` <span class="warn">Only ${c.events} separate events in this selection — treat as a rough guide.</span>`;
       return s;
     }
 
@@ -344,7 +382,7 @@
         st.cat = cell.cat; touched[prod + "cat"] = true; save(); draw();
       });
       const note = $(".imp-signote");
-      if (note) note.textContent = `Cell color = average ${ix.seasons.find(s => s.m === st.m).label} temperature at ${pt.name} ${P.windows[st.win][0]}–${P.windows[st.win][1]} days after that ${prod === "mjo" || prod === "gwo" ? "phase" : "signal"}. ${opt.signalNote || ""}`;
+      if (note) note.textContent = `Cell color = average ${ix.seasons.find(s => s.m === st.m).label} temperature at ${pt.name} ${P.windows[st.win][0]}–${P.windows[st.win][1]} days after that ${prod === "mjo" || prod === "gwo" ? "phase" : "signal"}, using the ENSO and amplitude choices above. ${opt.signalNote || ""}`;
     }
 
     draw();
