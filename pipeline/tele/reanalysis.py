@@ -146,6 +146,15 @@ def read_levels(var, year, levels, lat_slice=slice(None), url=None):
     return ts, arr
 
 
+def olr_dates():
+    """Set of dates present in the interpolated OLR file."""
+    ds = open_nc(URLS["olr"])
+    try:
+        return {t.date() for t in times(ds)}
+    finally:
+        ds.close()
+
+
 def read_olr_eq(dates, lat_slice):
     """Daily interpolated OLR for the given dates -> (t, lat, lon), aligned to `dates`.
     Read one calendar year per request (large requests get truncated by the server)
