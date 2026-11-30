@@ -14,7 +14,7 @@ on:
         description: "Days of observed history to seed"
         default: "150"
       composites:
-        description: "Rebuild the US composites even if they already exist"
+        description: "Rebuild the US composites and retrain the experimental outlook"
         type: boolean
         default: false
 
@@ -143,6 +143,22 @@ jobs:
         with:
           path: pipeline/cache
           key: psl-cache-${{ github.run_id }}-composites
+
+      - name: Train the experimental teleconnection outlook (about 10-20 minutes)
+        continue-on-error: true
+        env:
+          TELE_CACHE_DIR: ${{ github.workspace }}/pipeline/cache
+          TELE_DATA_DIR: ${{ github.workspace }}/site/data
+          TELE_STATE_DIR: ${{ github.workspace }}/site/_state
+          TELE_CLIMATOLOGY: ${{ github.workspace }}/pipeline/climatology.npz
+        run: |
+          current=$(python -c "import json, numpy as np; print(json.loads(str(np.load('site/_state/outlook_model.npz')['meta']))['version'])" 2>/dev/null || echo 0)
+          if [ "$current" = "1" ] && [ "${{ inputs.composites }}" != "true" ] && [ "${{ inputs.rebuild }}" != "true" ]; then
+            echo "Outlook model already trained (tick 'Rebuild the US composites' to retrain it)."
+          else
+            python pipeline/build_outlook_model.py
+          fi
+          python pipeline/make_outlook.py
 
       - name: Compare NAO / AO / PNA with CPC
         continue-on-error: true
