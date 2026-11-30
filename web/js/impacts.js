@@ -148,7 +148,7 @@
     el("rect", { x: L, y: T, width: MW, height: MH, fill: "#eef1f4" }, svg);
     const g = el("g", { "clip-path": `url(#${cid})` }, svg);
     el("rect", { x: L, y: T, width: MW, height: MH, fill: "#fff" }, g);
-    if (s.sample) TM.fillImage(g, pr, s.sample, 1, v => s.field.color(v));
+    if (s.sample) TM.fillImage(g, pr, s.sample, 1, v => (s.color || s.field.color)(v));
     if (s.dots) for (const p of s.dots) el("circle", { cx: pr.x(p[1]).toFixed(1), cy: pr.y(p[0]).toFixed(1), r: 1.4, fill: "#1b1b1b", opacity: 0.55 }, g);
     const fid = cid + "f";
     el("rect", { x: L, y: T, width: MW, height: MH }, el("clipPath", { id: fid }, el("defs", {}, svg)));
@@ -167,17 +167,18 @@
     el("rect", { x: L, y: T, width: MW, height: MH, fill: "none", stroke: "#000", "stroke-width": 1.2 }, svg);
     // color key
     const f = s.field, kx = W / 2 - 200, ky = T + MH + 14, kw = 400, n = 40;
-    for (let i = 0; i < n; i++) {
+    if (s.legend) s.legend(svg, L, ky, MW);
+    else for (let i = 0; i < n; i++) {
       const v = f.center - f.lim + (i + 0.5) / n * 2 * f.lim;
       el("rect", { x: kx + i * kw / n, y: ky, width: kw / n + 0.5, height: 11, fill: rgb(f.color(v)) }, svg);
     }
-    el("rect", { x: kx, y: ky, width: kw, height: 11, fill: "none", stroke: "#666", "stroke-width": 0.6 }, svg);
-    for (const v of f.ticks) {
+    if (!s.legend) el("rect", { x: kx, y: ky, width: kw, height: 11, fill: "none", stroke: "#666", "stroke-width": 0.6 }, svg);
+    if (!s.legend) for (const v of f.ticks) {
       const x = kx + (v - (f.center - f.lim)) / (2 * f.lim) * kw;
       el("line", { x1: x, x2: x, y1: ky + 11, y2: ky + 15, stroke: "#333" }, svg);
       text(svg, x, ky + 28, f.tick(v), { "font-size": 11.5, "text-anchor": "middle", fill: "#333" });
     }
-    text(svg, kx - 8, ky + 10, f.short, { "font-size": 12, "text-anchor": "end", fill: "#333" });
+    if (!s.legend) text(svg, kx - 8, ky + 10, f.short, { "font-size": 12, "text-anchor": "end", fill: "#333" });
     if (s.dots) { el("circle", { cx: kx + kw + 16, cy: ky + 6, r: 1.6, fill: "#1b1b1b" }, svg); text(svg, kx + kw + 22, ky + 10, "significant", { "font-size": 11.5, fill: "#333" }); }
     // hover / click
     const inMap = p => p.x >= L && p.x <= L + MW && p.y >= T && p.y <= T + MH;
@@ -408,5 +409,5 @@
     return wsum ? s / wsum : null;
   }
 
-  window.TeleImpacts = { panel, beringIndex, doyIndex, fmtDay, getIndex };
+  window.TeleImpacts = { panel, beringIndex, doyIndex, fmtDay, getIndex, usMap, gridInfo, toFull, dilate, hexBits, unpack, FIELDS, esc };
 })();
