@@ -731,17 +731,14 @@ def write_product(out_dir, key, comps, meta_cats, enso_key, amp):
     return summary
 
 
-# ---------------------------------------------------------------------------
-def build(clim, years, out_dir, readers):
-    dates = [dt.date(years[0], 1, 1) + dt.timedelta(days=i)
-             for i in range((dt.date(years[-1], 12, 31) - dt.date(years[0], 1, 1)).days + 1)]
+def load_us_data(years, dates, cpc_reader):
+    """CPC daily tmax/tmin/precip for `years` -> USData on `dates` (years that cannot be
+    downloaded are skipped and left missing)."""
     pos = {d: i for i, d in enumerate(dates)}
-
-    # ---- US temperature and precipitation
     arrays, lats, lons = {}, None, None
     for var in ("tmax", "tmin", "precip"):
         A = None
-        got = per_year(years, lambda y: readers["cpc"](var, y), "CPC " + var)
+        got = per_year(years, lambda y: cpc_reader(var, y), "CPC " + var)
         if not got:
             raise RuntimeError(f"no {var} data")
         for y, (ts, la, lo, a) in sorted(got.items()):
@@ -755,8 +752,18 @@ def build(clim, years, out_dir, readers):
                     A[pos[d]] = f
         arrays[var] = A
         log.info("%s: %.1f%% of values present", var, 100 * np.isfinite(A).mean())
-    us = USData(dates, lats, lons, (arrays["tmax"] + arrays["tmin"]) / 2.0, arrays["precip"])
-    del arrays
+    return USData(dates, lats, lons, (arrays["tmax"] + arrays["tmin"]) / 2.0, arrays["precip"])
+
+
+# ---------------------------------------------------------------------------
+def build(clim, years, out_dir, readers):
+    dates = [dt.date(years[0], 1, 1) + dt.timedelta(days=i)
+             for i in range((dt.date(years[-1], 12, 31) - dt.date(years[0], 1, 1)).days + 1)]
+    pos = {d: i for i, d in enumerate(dates)}
+
+    # ---- US temperature and precipitation
+    us = load_us_data(years, dates, readers["cpc"])
+    lats, lons = us.lats, us.lons
 
     # ---- ENSO classes from CPC's Oceanic Nino Index
     try:
