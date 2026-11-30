@@ -257,8 +257,18 @@ def read_cpc(var, year):
     i0, i1, j0, j1 = ii.min(), ii.max(), jj.min(), jj.max()
     ts = [t.date() for t in ra.times(ds)]
     log.info("CPC %s %d", var, year)
-    a = np.ma.filled(ds.variables[var][:, i0:i1 + 1:2, j0:j1 + 1:2].astype(float), np.nan)
+    # Plain (unstrided) month-sized blocks: strided requests over a whole year can time
+    # out on the server. Thin to every 2nd point here; same points as the strided read.
+    parts = []
+    with short_retries():
+        for m in range(1, 13):
+            idx = [k for k, d in enumerate(ts) if d.month == m]
+            if not idx:
+                continue
+            blk = ds.variables[var][idx[0]:idx[-1] + 1, i0:i1 + 1, j0:j1 + 1]
+            parts.append(np.ma.filled(np.ma.asarray(blk, float), np.nan)[:, ::2, ::2])
     ds.close()
+    a = np.concatenate(parts, axis=0)
     la, lo = lat[i0:i1 + 1:2], lon[j0:j1 + 1:2]
     if la[0] < la[-1]:
         la, a = la[::-1], a[:, ::-1]
@@ -267,6 +277,35 @@ def read_cpc(var, year):
     if cpath and year < dt.date.today().year:
         np.savez(cpath, t=np.array([d.isoformat() for d in ts]), lat=la, lon=lo, a=a.astype(np.float32))
     return ts, la, lo, a
+
+
+class short_retries:
+    """Fewer, shorter PSL retries for the per-year composite downloads: a year that keeps
+    failing is skipped (see build) instead of holding the run up for half an hour."""
+    def __enter__(self):
+        self.saved = ra.WAITS
+        ra.WAITS = [30, 90, 180]
+
+    def __exit__(self, *exc):
+        ra.WAITS = self.saved
+        return False
+
+
+def per_year(years, fn, what, max_consecutive=3):
+    """Call fn(year) for each year; skip years that fail. Stop if PSL looks down."""
+    out, failed, run = {}, [], 0
+    for y in years:
+        try:
+            out[y] = fn(y)
+            run = 0
+        except Exception as e:                                   # noqa: BLE001
+            failed.append(y); run += 1
+            log.warning("%s %d failed (%s); skipping that year", what, y, str(e)[:120])
+            if run >= max_consecutive:
+                raise RuntimeError(f"{what}: {run} years in a row failed; PSL looks unavailable") from e
+    if failed:
+        log.warning("%s: skipped %d years: %s", what, len(failed), failed)
+    return out
 
 
 def _runs(idx):
@@ -348,8 +387,10 @@ def rmm_history(clim, years, dates):
     eqs = slice(int(np.where(EQ_MASK)[0][0]), int(np.where(EQ_MASK)[0][-1]) + 1)
     w = np.cos(np.deg2rad(LAT[EQ_MASK]))
     tsu, u850, u200 = [], [], []
-    for y in years:
-        ts, u = ra.read_levels("uwnd", y, [850, 200], eqs)
+    def read_eq(y):
+        with short_retries():
+            return ra.read_levels("uwnd", y, [850, 200], eqs)
+    for y, (ts, u) in sorted(per_year(years, read_eq, "equatorial wind").items()):
         tsu += ts
         u850.append((u[:, 0] * w[None, :, None]).sum(1) / w.sum())
         u200.append((u[:, 1] * w[None, :, None]).sum(1) / w.sum())
@@ -401,8 +442,10 @@ def aam_history(clim, years, dates, read=read_u_zonal_mean):
     pos = {d: i for i, d in enumerate(dates)}
     aam = np.full(len(dates), np.nan)
     lat = None
-    for y in years:
-        ts, lat, ub = read(y)
+    def safe_read(y):
+        with short_retries():
+            return read(y)
+    for y, (ts, lat, ub) in sorted(per_year(years, safe_read, "zonal wind").items()):
         m = aam_from_ubar(ub, lat, AAM_LEVELS)
         m[np.isnan(ub).any(axis=(1, 2))] = np.nan
         for d, v in zip(ts, m):
@@ -446,8 +489,10 @@ def bering_history(clim, years, dates, read=None, monthly=None):
     zm = np.asarray(clim["z500_mean"])[:, :37][:, rows][:, :, cols]          # (366, r, c)
     pos = {d: i for i, d in enumerate(dates)}
     raw = np.full(len(dates), np.nan); anom = np.full(len(dates), np.nan)
-    for y in years:
-        ts, z = read(y)
+    def safe_read(y):
+        with short_retries():
+            return read(y)
+    for y, (ts, z) in sorted(per_year(years, safe_read, "500 hPa heights").items()):
         z5 = z[:, 0][:, rows][:, :, cols]
         for t, f in zip(ts, z5):
             d = t.date() if isinstance(t, dt.datetime) else t
@@ -696,8 +741,10 @@ def build(clim, years, out_dir, readers):
     arrays, lats, lons = {}, None, None
     for var in ("tmax", "tmin", "precip"):
         A = None
-        for y in years:
-            ts, la, lo, a = readers["cpc"](var, y)
+        got = per_year(years, lambda y: readers["cpc"](var, y), "CPC " + var)
+        if not got:
+            raise RuntimeError(f"no {var} data")
+        for y, (ts, la, lo, a) in sorted(got.items()):
             if A is None:
                 lats, lons = la, lo
                 A = np.full((len(dates), la.size, lo.size), np.nan, np.float32)
