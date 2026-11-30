@@ -311,3 +311,19 @@ def test_pack_oni_and_detrend():
     m, v = bc.enso_masks(dates, oni)
     assert list(m["seln"]) == [True, True, False, False] and list(m["lan"]) == [False, False, True, False]
     assert list(m["neu"]) == [False] * 4 and m["all"].all()
+
+
+def test_per_year_skips_and_aborts():
+    import pytest
+    def fn(y):
+        if y in (2002, 2004):
+            raise RuntimeError("NetCDF: DAP failure")
+        return y * 2
+    assert bc.per_year([2001, 2002, 2003, 2004, 2005], fn, "test") == {2001: 4002, 2003: 4006, 2005: 4010}
+    with pytest.raises(RuntimeError, match="in a row"):
+        bc.per_year([2001, 2002, 2003, 2004], lambda y: 1 / 0 if y > 2001 else 1, "test")
+    from tele import reanalysis as ra
+    before = ra.WAITS
+    with bc.short_retries():
+        assert ra.WAITS == [30, 90, 180]
+    assert ra.WAITS == before
