@@ -92,6 +92,14 @@ jobs:
           TELE_CLIMATOLOGY: ${{ github.workspace }}/pipeline/climatology.npz
         run: python pipeline/enso_status.py
 
+      - name: Experimental teleconnection outlook
+        continue-on-error: true
+        env:
+          TELE_DATA_DIR: ${{ github.workspace }}/site/data
+          TELE_STATE_DIR: ${{ github.workspace }}/site/_state
+          TELE_CLIMATOLOGY: ${{ github.workspace }}/pipeline/climatology.npz
+        run: python pipeline/make_outlook.py
+
       - name: Save data (single commit, no history buildup)
         id: save
         run: |
