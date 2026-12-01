@@ -103,4 +103,37 @@ def test_daily_outlook(tmp_path):
     assert np.nanmean(gfs[e]) < np.nanmean(gefs[e])         # stronger AO -> colder
     assert "wk34|bsr|p" in res["maps"] and any("Strong El Niño" in f for f in res["flags"])
     assert os.path.exists(data / "outlook" / "archive" / "20260120.json")
+    # ---- analogs: third outlook and the ranked list
+    assert os.path.exists(model_dir / "analog_db.npz")
+    assert "d6_10|analog|t" in res["maps"] and "wk34|analog|p" in res["maps"]
+    al = json.load(open(data / "outlook" / "analogs.json"))
+    a = al["analogs"]["d6_10"]
+    assert a["target"]["ao"] == 2.0 and a["k"] >= 20
+    ev = a["events"]
+    assert 10 <= len(ev) <= mo.TOP_EVENTS
+    assert all(ev[i]["dist"] <= ev[i + 1]["dist"] for i in range(len(ev) - 1))
+    ds = sorted(dt.date.fromisoformat(x["date"]) for x in ev)
+    assert all((ds[i + 1] - ds[i]).days > mo.EVENT_GAP for i in range(len(ds) - 1))     # separate events
+    assert np.mean([x["values"]["ao"] for x in ev[:5]]) > 0.5                           # leans to the strong +AO (11 features matched at once)
+    assert all(int(x["date"][5:7]) in (12, 1, 2) for x in ev)                           # same season
+    comp = bc.unpack(a["composite"]["t"], 5)
+    assert np.nanmean(comp[e]) < -1.5 and abs(np.nanmean(comp[~e])) < 1.0              # analogs see the cold East
+    blend = bc.unpack(res["maps"]["d6_10|analog|t"]["consensus"]["mean"], 5)
+    assert np.nanmean(blend[e]) < -1.5
+    assert 0.0 <= a["blend_weight"]["t"] <= 1.0
+    lb, ln_, la = (bc.unpack(res["maps"]["d6_10|analog|t"]["consensus"][c], 1) for c in ("b3", "n3", "a3"))
+    assert np.all(np.abs(lb + ln_ + la - 100) <= 2)
+    hist_js = json.load(open(data / "analogs" / "history.json"))
+    assert len(hist_js["series"]["ao"]) == len(us.dates)
+    months = json.load(open(data / "analogs" / "months.json"))
+    assert "2003-01" in months["months"] and "t" in months["months"]["2003-01"]
     assert mo.make(str(data), str(model_dir), ["gfs", "gefs"]) is None     # unchanged -> skipped
+
+
+def test_analog_pick_caps_years():
+    D = np.array([[0.1, 0.2, 0.3, 0.4, 0.5, np.inf]])
+    yrs = np.array([1, 1, 1, 2, 2, 3])
+    idx = bom.analog_pick(D, yrs, k=4, per_year=2)
+    assert list(idx[0]) == [0, 1, 3, 4]
+    idx = bom.analog_pick(D, yrs, k=6, per_year=2)
+    assert list(idx[0]) == [0, 1, 3, 4, -1, -1]           # inf (same year) never picked
