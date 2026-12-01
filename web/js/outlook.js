@@ -6,7 +6,7 @@
   "use strict";
   const TC = window.TeleCharts, el = TC.el, text = TC.text;
   const PERIODS = [["d6_10", "6–10 day"], ["d8_14", "8–14 day"], ["wk34", "Week 3–4"]];
-  const VERSIONS = [["tele", "Teleconnections"], ["bsr", "Teleconnections + Bering Sea Rule"]];
+  const VERSIONS = [["tele", "Teleconnections"], ["bsr", "Teleconnections + Bering Sea Rule"], ["analog", "Teleconnections + Analogs"]];
   const DEFAULT_CATS = { d6_10: 3, d8_14: 3, wk34: 2 };
   const st = { period: "d6_10", v: "t", show: "prob", cats: {}, src: "consensus", region: "eky" };
   const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -27,7 +27,7 @@
   async function render(main, ctx) {
     const C = ctx.C, TI = window.TeleImpacts;
     main.innerHTML = `<div class="card"><div class="ol-head"></div><div class="ol-ctl"></div><div class="ol-flags"></div>
-      <div class="ol-maps"><div class="chart" id="olMap0"></div><div class="chart" id="olMap1"></div></div>
+      <div class="ol-maps"><div class="chart" id="olMap0"></div><div class="chart" id="olMap1"></div><div class="chart" id="olMap2"></div></div>
       <div class="ol-sum"></div></div>
       <div class="card"><div class="ol-twocol"><div><table class="ol-tab" id="olTab"></table></div><div id="olInputs"></div></div>
       <details class="imp-about ol-about"><summary>How this experimental outlook works</summary><div id="olAbout"></div></details></div>`;
@@ -118,8 +118,11 @@
         }
         const fieldForKey = st.show === "mean" ? TI.FIELDS[st.v === "t" ? "t" : "p"] : { color, short: "", ticks: [], tick: () => "", center: 0, lim: 1 };
         const title = st.show === "skill" ? `${vlabel} — past skill (${cats()}-category Heidke)` : vlabel;
+        const bw = version === "analog" && res.skill[`${st.period}|analog|${st.v}`] ? res.skill[`${st.period}|analog|${st.v}`].blend_weight : null;
         const sub = `${st.v === "t" ? "Temperature" : "Precipitation"} · ${fmtD(per.start)}–${fmtD(per.end)}` +
-          (st.show === "skill" ? ` · ${res.model_period[0]}–${res.model_period[1]} cross-validated` : st.src !== "consensus" && st.period !== "wk34" ? ` · ${C.models[st.src] ? C.models[st.src].label : st.src} indices` : "");
+          (st.show === "skill" ? ` · ${res.model_period[0]}–${res.model_period[1]} cross-validated` :
+           version === "analog" ? ` · ${bw != null ? Math.round(100 * bw) + "% analogs, " + Math.round(100 - 100 * bw) + "% Bering-version outlook" : "blend"} · consensus inputs` :
+           st.src !== "consensus" && st.period !== "wk34" ? ` · ${C.models[st.src] ? C.models[st.src].label : st.src} indices` : "");
         if (!sample) { box.innerHTML = `<div class="empty">No skill map available.</div>`; readouts.push(null); return; }
         TI.usMap(box, { title, sub, field: fieldForKey, us, home, sample, color, legend,
           hover: (lat, lon) => {
@@ -131,7 +134,9 @@
         readouts.push({ version, vlabel, sA2, sB3, sN3, sA3, sMean, sSk, f });
       });
       // summary of historical skill
-      const ssum = VERSIONS.map(([v, l]) => { const s = res.skill[`${st.period}|${v}|${st.v}`]; return s ? `${l}: correlation ${s.corr.toFixed(2)}, Heidke ${Math.round(100 * (cats() === 3 ? s.hss3 : s.hss2))} (US average, ${s.interactions ? "with" : "without"} interaction terms)` : ""; }).filter(Boolean);
+      const ssum = VERSIONS.map(([v, l]) => { const s = res.skill[`${st.period}|${v}|${st.v}`]; if (!s) return "";
+        const extra = v === "analog" ? `blend ${Math.round(100 * s.blend_weight)}% analogs; analogs alone: correlation ${s.analog_only.corr.toFixed(2)}` : `${s.interactions ? "with" : "without"} interaction terms`;
+        return `${l}: correlation ${s.corr.toFixed(2)}, Heidke ${Math.round(100 * (cats() === 3 ? s.hss3 : s.hss2))} (US average, ${extra})`; }).filter(Boolean);
       $(".ol-sum").innerHTML = `<b>Past skill for this season and period</b> (each year forecast by a model trained on the other years): ${ssum.join(" · ")}. Heidke 0 = no better than chance, 100 = perfect.` +
         (anyMap && anyMap.spread > 0 ? ` Models disagree by about ${st.v === "t" ? anyMap.spread.toFixed(1) + "°F" : "some"} on average; that spread is folded into the probabilities.` : "");
       table(readouts);
@@ -161,7 +166,7 @@
         const fake = { sA2: () => m("sA2"), sB3: () => m("sB3"), sN3: () => m("sN3"), sA3: () => m("sA3") };
         return [catText(fake, 0, 0), m("sMean")];
       };
-      const head = `<tr><th></th>${readouts.map(r => r ? `<th>${r.vlabel.replace("Teleconnections + Bering Sea Rule", "+ Bering Sea Rule")}</th>` : "").join("")}</tr>`;
+      const head = `<tr><th></th>${readouts.map(r => r ? `<th>${r.vlabel.replace("Teleconnections + Bering Sea Rule", "+ Bering Sea Rule").replace("Teleconnections + Analogs", "+ Analogs")}</th>` : "").join("")}</tr>`;
       $("#olTab").innerHTML = head + rows.map(row => `<tr class="${row.pt ? "pt" : ""}"><td>${row.pt ? "◉ " : ""}${TI.esc(row.name)}</td>${readouts.map(r => {
         if (!r) return "";
         const [[t, c], m] = avgAt(r, row.pts);
@@ -187,6 +192,7 @@
       <p><b>Where the inputs come from.</b> For 6–10 and 8–14 days each model's own index forecasts are plugged in, giving one outlook per model; the consensus averages them and widens the probabilities where they disagree. Week 3–4 is beyond the index forecasts, so it uses only what is known at issue time (recent patterns, MJO, GWO, ENSO, AAM, Bering index) and is usually weaker.</p>
       <p><b>Probabilities.</b> Shown like CPC's outlooks, in three categories (below, near, above normal; equal chances = 33% each) or two (above or below the median; equal chances = 50%). The probabilities come from the regression's past errors at each grid point plus the spread between models. Every tilt is colored; the palest shades are weak leans.</p>
       <p><b>Past skill.</b> Each year from ${res.model_period[0]}–${res.model_period[1]} was forecast by a model trained on the other years, using the observed indices (so real forecasts, which depend on how good the model index forecasts are, will score somewhat lower). Heidke skill: 0 = no better than chance, 100 = perfect. Temperature is detrended, so it does not include the warming trend.</p>
+      <p><b>Analogs (third map).</b> The same inputs (the consensus of the models) are compared with every day from ${res.model_period[0]}–${res.model_period[1]} in the same season. The closest past days (at most three from any one year) are averaged — what actually happened after them — and blended with the Bering-version outlook. How much weight the analogs get was chosen by testing each blend on past years; a blend of 0% means the analogs did not add anything for that season and period. The ranked analogs and their maps are on the <b>Analogs</b> tab.</p>
       <p><b>Calibration (next step).</b> Each outlook is archived; once observations for its period are in, it will be scored and the probabilities adjusted if they prove too sharp or too timid.</p>`;
     draw();
   }

@@ -141,7 +141,7 @@
     if (y0 < 0 && y1 > 0) el("line", { x1: L, x2: R, y1: sy(0), y2: sy(0), stroke: "#475569", "stroke-width": 1.6 }, g);
     if (spec.initTime) {
       el("line", { x1: sx(spec.initTime), x2: sx(spec.initTime), y1: T, y2: B, stroke: "#64748b", "stroke-width": 1.2, "stroke-dasharray": "6,4" }, g);
-      text(g, sx(spec.initTime) + 5, T + 14, "init", { "font-size": 11.5, fill: "#64748b" });
+      text(g, sx(spec.initTime) + 5, T + 14, spec.initLabel || "init", { "font-size": 11.5, fill: "#64748b" });
     }
 
     // clip to plot
