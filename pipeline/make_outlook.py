@@ -8,6 +8,12 @@ Uses the model trained by build_outlook_model.py and today's inputs:
 Each model gives its own outlook; the consensus is their average, with the spread between
 models added to the forecast uncertainty. Week 3-4 uses observed precursors only.
 
+Analogs: the same inputs (consensus of the models) are matched against every day of
+1979-last year in the same season; the closest days (at most 3 per year) are averaged and
+blended with the Bering-version outlook at the trained weight -> a third outlook
+("Teleconnections + Analogs"). The ranked analog list with each analog's maps goes to
+<data_dir>/outlook/analogs.json for the Analogs tab.
+
 Writes <data_dir>/outlook/latest.json and an archive copy per issue day (kept 120 days)
 for verification. Skips the work when nothing has changed since the last run.
 
@@ -33,7 +39,141 @@ from tele.climo import cal_index               # noqa: E402
 log = logging.getLogger("tele")
 TFMT = "%Y%m%d%H"
 KEEP_DAYS = 120
-OUTPUT_VERSION = 1
+OUTPUT_VERSION = 2
+TOP_EVENTS = 15                 # analogs listed on the page (separate events)
+EVENT_GAP = 10                  # days: closer analogs count as the same event
+
+
+class AnalogDB:
+    """Daily history saved by build_outlook_model.py (analog_db.npz)."""
+
+    def __init__(self, path):
+        z = np.load(path, allow_pickle=False)
+        self.dates = [dt.date(int(d) // 10000, int(d) // 100 % 100, int(d) % 100) for d in z["dates"]]
+        self.month = np.array([d.month for d in self.dates])
+        self.year = np.array([d.year for d in self.dates])
+        self.ks = np.array([cal_index(d) for d in self.dates])
+        self.T = np.where(z["T"] == -128, np.nan, z["T"] / 3.0).astype(np.float32)
+        Pc = z["P"].astype(np.float32)
+        self.P = np.where(z["P"] == -128, np.nan, (Pc / 10.0) ** 3).astype(np.float32)
+        self.z = z
+
+    def X(self, period):
+        return self.z[f"X__{period}"]
+
+    def window(self, i, a, b, A):
+        if i + a < 0 or i + b >= len(self.dates):
+            return None
+        with np.errstate(invalid="ignore"):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                return np.nanmean(A[i + a:i + b + 1], 0)
+
+    def outcome(self, i, period):
+        """Observed outcome of issue day i for `period`: T anomaly (F), transformed
+        precipitation anomaly (as in training), precipitation % of normal."""
+        a, b = ol.PERIODS[period]
+        t = self.window(i, a, b, self.T)
+        pw = self.window(i, a, b, self.P)
+        if t is None or pw is None:
+            return None
+        k = self.ks[i]
+        zc = self.z[f"zcd__{period}"][k]
+        pc = self.z[f"pcd__{period}"][k]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            pct = np.where(pc > 0.3, 100.0 * pw / pc, np.nan)
+        return t, np.cbrt(np.maximum(pw, 0)) - zc, pct
+
+    def search(self, target, mu, sd, weights, months, k, per_year):
+        """target: feature vector. Returns (order of candidate rows by distance,
+        distances in weighted-RMS standard deviations, picked rows for the blend)."""
+        X = self.X_cur
+        ok = np.isin(self.month, months) & np.isfinite(X).all(1)
+        rows = np.where(ok)[0]
+        Z = (X[rows] - mu) / sd
+        zt = (np.asarray(target) - mu) / sd
+        w = np.asarray(weights)
+        d = np.sqrt(((Z - zt) ** 2 * w).sum(1) / w.sum())
+        order = np.argsort(d)
+        picks, cnt = [], {}
+        for j in order:
+            y = self.year[rows[j]]
+            if cnt.get(y, 0) >= per_year:
+                continue
+            cnt[y] = cnt.get(y, 0) + 1
+            picks.append(j)
+            if len(picks) == k:
+                break
+        return rows, d, order, picks
+
+
+def run_analogs(db, model, period, m_cal, target, reg, out):
+    """Analog search for one period. reg: {var: (mean, spread)} of the Bering-version
+    consensus. Adds the blended maps to out["maps"] and returns the page summary."""
+    kt = f"t|{period}|analog|{m_cal}"
+    info = model.meta["combos"].get(kt)
+    if info is None:
+        return None
+    names = info["features"]
+    db.X_cur = db.X(period)
+    smon = [(m_cal - 2) % 12 + 1, m_cal, m_cal % 12 + 1]
+    rows, d, order, picks = db.search([target[n] for n in names], model.get(kt, "amu"), model.get(kt, "asd"),
+                                      info["weights"], smon, info["k"], info["per_year"])
+    outs = {}
+    for j in picks:
+        o = db.outcome(rows[j], period)
+        if o is not None:
+            outs[j] = o
+    if len(outs) < 5:
+        return None
+    A = {"t": np.nanmean([o[0] for o in outs.values()], 0), "p": np.nanmean([o[1] for o in outs.values()], 0)}
+    pct = np.nanmean([o[2] for o in outs.values()], 0)
+    above = 100.0 * np.nanmean([o[0] > 0 for o in outs.values()], 0)
+    blend = {}
+    for var in ("t", "p"):
+        key = f"{var}|{period}|analog|{m_cal}"
+        if key not in model.meta["combos"] or var not in reg:
+            continue
+        w = float(model.get(key, "w")[0])
+        rmean, rspread = reg[var]
+        mean = (1 - w) * rmean + w * A[var]
+        sdres, q = model.get(key, "sdres"), model.get(key, "q")
+        pr = ol.probabilities(mean, np.sqrt(sdres ** 2 + ((1 - w) * rspread) ** 2), q[0], q[1], q[2])
+        cons = {"mean": encode_mean(model, key, var, mean)}
+        cons.update({k: bc.pack(100 * v, 1, 0, 0, 100) for k, v in pr.items()})
+        aonly = {"mean": encode_mean(model, key, var, A[var])}
+        out["maps"][f"{period}|analog|{var}"] = {"consensus": cons, "sources": {"analogs only": aonly},
+                                                 "spread": round(float(np.nanmean((1 - w) * rspread)), 3)}
+        out["skill"][f"{period}|analog|{var}"] = model.meta["combos"][key]
+        blend[var] = w
+    # separate events for the list: skip days within EVENT_GAP of one already listed
+    events, taken = [], []
+    for j in order:
+        i = rows[j]
+        if any(abs(i - t) <= EVENT_GAP for t in taken):
+            continue
+        o = db.outcome(i, period)
+        if o is None:
+            continue
+        taken.append(i)
+        x = db.X_cur[i]
+        events.append({"date": str(db.dates[i]), "dist": round(float(d[j]), 3),
+                       "values": {n: round(float(v), 2) for n, v in zip(names, x)},
+                       "t": bc.pack(o[0], 5), "p": bc.pack(o[2], 0.5, 100, -50, 127),
+                       "in_blend": bool(j in outs)})
+        if len(events) == TOP_EVENTS:
+            break
+    dsorted = d[order]
+    return {"target": {n: round(float(target[n]), 2) for n in names}, "weights": info["weights"],
+            "features": names, "k": len(outs), "candidates": int(len(rows)),
+            "median_dist": round(float(np.median(dsorted)), 3), "blend_weight": blend,
+            "skill": {v: {"blend": {x: model.meta["combos"][f"{v}|{period}|analog|{m_cal}"][x] for x in ("corr", "hss2", "hss3")},
+                          "analog_only": model.meta["combos"][f"{v}|{period}|analog|{m_cal}"]["analog_only"]}
+                      for v in ("t", "p") if f"{v}|{period}|analog|{m_cal}" in model.meta["combos"]},
+            "composite": {"t": bc.pack(A["t"], 5), "p": bc.pack(pct, 0.5, 100, -50, 127), "above": bc.pack(above, 1, 0, 0, 100)},
+            "picked": [str(db.dates[rows[j]]) for j in outs],
+            "events": events}
 
 
 def _t(s):
@@ -168,6 +308,8 @@ def make(data_dir, state_dir, config_models, now=None):
     if not os.path.exists(mpath):
         log.info("no outlook model yet (run Setup); skipping"); return None
     model = Model(mpath)
+    dbpath = os.path.join(state_dir, "analog_db.npz")
+    db = AnalogDB(dbpath) if os.path.exists(dbpath) else None
     with open(os.path.join(data_dir, "analysis.json")) as f:
         an = json.load(f)
     obs = daily_obs(an)
@@ -239,6 +381,9 @@ def make(data_dir, state_dir, config_models, now=None):
                               "end": str(t0 + dt.timedelta(days=b))} for p, (a, b) in ol.PERIODS.items()},
               "runs": {m: r["run"] for m, r in runs.items()}, "enso": enso, "missing_inputs": missing,
               "inputs": {}, "maps": {}, "skill": {}}
+    analogs = {"version": OUTPUT_VERSION, "issued": str(t0), "generated": result["generated"],
+               "grid": model.meta["grid"], "cells": model.meta["cells"], "periods": result["periods"],
+               "model_period": model.meta["period"], "enso": enso, "missing_inputs": missing, "analogs": {}}
     for period, (a, b) in ol.PERIODS.items():
         # pattern values per source
         sources = {}
@@ -254,6 +399,7 @@ def make(data_dir, state_dir, config_models, now=None):
         result["inputs"][period] = {"patterns": sources, "precursors": pre, "bering": bering(period)}
         if not sources:
             log.warning("outlook %s: no inputs", period); continue
+        reg = {}
         for version in ol.VERSIONS:
             for var in ("t", "p"):
                 key = f"{var}|{period}|{version}|{m_cal}"
@@ -280,9 +426,24 @@ def make(data_dir, state_dir, config_models, now=None):
                 result["maps"][f"{period}|{version}|{var}"] = {"consensus": cons, "sources": per,
                                                                 "spread": round(float(np.nanmean(spread)), 3)}
                 result["skill"][f"{period}|{version}|{var}"] = model.meta["combos"][key]
+                if version == "bsr":
+                    reg[var] = (mean, spread)
+        if db is not None:
+            target = {k: float(np.mean([s[k] for s in sources.values()])) for k in ol.PATTERNS}
+            target.update(pre)
+            target["bering"] = bering(period)
+            try:
+                a_out = run_analogs(db, model, period, m_cal, target, reg, result)
+            except (KeyError, ValueError) as e:
+                log.warning("analogs %s failed: %s", period, e); a_out = None
+            if a_out:
+                analogs["analogs"][period] = a_out
     result["flags"] = flags(result, pre)
     with open(lpath, "w") as f:
         json.dump(result, f, separators=(",", ":"))
+    if db is not None:
+        with open(os.path.join(out_dir, "analogs.json"), "w") as f:
+            json.dump(analogs, f, separators=(",", ":"))
     arch = {k: result[k] for k in ("version", "issued", "generated", "periods", "runs", "enso", "inputs", "grid", "cells", "fingerprint")}
     arch["maps"] = {k: v["consensus"] for k, v in result["maps"].items()}
     with open(os.path.join(out_dir, "archive", f"{t0:%Y%m%d}.json"), "w") as f:
