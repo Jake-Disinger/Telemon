@@ -209,6 +209,47 @@ def weighted_distance(Z, Zc, w):
     return np.sqrt(np.maximum(d2, 0))
 
 
+def blend_analogs(us, XA, names, wv, year, var, per, m, cvreg, rows, Y, q, pick_cache, arrays, meta_combos, skill_maps):
+    """Cross-validated analog forecasts for one season/period/variable (analogs from other
+    years only), blended with the Bering-version regression at the weight that verifies best."""
+    Xr = XA[rows]
+    mu, sd = Xr.mean(0), Xr.std(0); sd[sd == 0] = 1
+    ck = (m, rows.tobytes())
+    if ck not in pick_cache:
+        Z = (Xr - mu) / sd
+        yrs = year[rows]
+        D = weighted_distance(Z, Z, wv).astype(np.float32)
+        D[yrs[:, None] == yrs[None, :]] = np.inf                   # other years only
+        pick_cache.clear(); pick_cache[ck] = analog_pick(D, yrs)
+        del D
+    A = analog_mean(pick_cache[ck], Y)
+    best = None
+    for w in BLEND_W:
+        pred = (1 - w) * cvreg + w * A
+        mse = float(np.mean((Y - pred) ** 2))
+        if best is None or mse < best[1]:
+            best = (w, mse, pred)
+    w, mse, pred = best
+    sk = skill(pred, Y, q)
+    ska = skill(A, Y, q)
+    key = f"{var}|{per}|analog|{m}"
+    arrays.update({f"{key}|w": np.array([w]), f"{key}|sdres": sk["sdres"].astype(np.float32),
+                   f"{key}|q": q.astype(np.float32), f"{key}|amu": mu, f"{key}|asd": sd})
+    if var == "p":
+        for extra in ("zc", "pw"):
+            arrays[f"{key}|{extra}"] = arrays[f"{var}|{per}|bsr|{m}|{extra}"]
+    mse_clim = float(np.mean((Y - Y.mean(0)) ** 2))
+    meta_combos[key] = {"features": names, "weights": [float(x) for x in wv], "k": ANALOG_K,
+                        "per_year": ANALOG_PER_YEAR, "blend_weight": w, "rows": int(rows.sum()),
+                        "msss": round(1 - mse / mse_clim, 4),
+                        "corr": round(float(np.nanmean(sk["corr"])), 3), "hss2": round(float(np.nanmean(sk["hss2"])), 3),
+                        "hss3": round(float(np.nanmean(sk["hss3"])), 3),
+                        "analog_only": {"corr": round(float(np.nanmean(ska["corr"])), 3),
+                                        "hss2": round(float(np.nanmean(ska["hss2"])), 3)}}
+    skill_maps[key] = {"corr": bc.pack(smooth(us, sk["corr"], 1), 100), "hss2": bc.pack(smooth(us, sk["hss2"], 1), 100),
+                       "hss3": bc.pack(smooth(us, sk["hss3"], 1), 100)}
+
+
 def smooth(us, v, passes=2):
     g = us.grid(np.asarray(v, float))
     for _ in range(passes):
@@ -233,7 +274,11 @@ def train(us, hist, years, out_npz, out_skill, min_rows=300):
     arrays, meta_combos, skill_maps = {}, {}, {}
     analog_db = {}
     for period in ol.PERIODS:
-        blend_jobs = {}
+        # analog predictors for this period (same inputs as the Bering version, no interactions)
+        names, XA = analog_features(predictor_table(dates, hist, period, "bsr"))
+        wv = np.array([ANALOG_WEIGHTS[n] for n in names])
+        analog_db[f"X__{period}"] = XA.astype(np.float32)
+        pick_cache = {}
         for version in ol.VERSIONS:
             vals = predictor_table(dates, hist, period, version)
             for m in range(1, 13):
@@ -269,8 +314,9 @@ def train(us, hist, years, out_npz, out_skill, min_rows=300):
                     if var == "p":
                         arrays[f"{key}|zc"] = np.nanmean(targets[period]["zc"][rows], 0).astype(np.float32)
                         arrays[f"{key}|pw"] = np.nanmean(targets[period]["pw"][rows], 0).astype(np.float32)
-                    if version == "bsr":
-                        blend_jobs[(var, period, m)] = (f["cv"], rows, Y, q)
+                    if version == "bsr":                       # done here so nothing big is kept
+                        blend_analogs(us, XA, names, wv, year, var, period, m, f["cv"], rows, Y, q,
+                                      pick_cache, arrays, meta_combos, skill_maps)
                     meta_combos[key] = {"features": ol.feature_names(version, f["full"]), "alpha": f["alpha"],
                                         "interactions": bool(f["full"]), "rows": int(rows.sum()),
                                         "msss": round(1 - f["mse"] / f["mse_clim"], 4),
@@ -281,51 +327,6 @@ def train(us, hist, years, out_npz, out_skill, min_rows=300):
                                        "hss3": bc.pack(smooth(us, sk["hss3"], 1), 100)}
                     del fits
             log.info("outlook %s / %s trained", period, version)
-        # ---- analogs for this period: cross-validated analog forecasts, blended with the
-        #      Bering-version regression at the weight that verifies best
-        names, XA = analog_features(predictor_table(dates, hist, period, "bsr"))
-        wv = np.array([ANALOG_WEIGHTS[n] for n in names])
-        analog_db[f"X__{period}"] = XA.astype(np.float32)
-        pick_cache = {}
-        for (var, per, m), (cvreg, rows, Y, q) in blend_jobs.items():
-            Xr = XA[rows]
-            mu, sd = Xr.mean(0), Xr.std(0); sd[sd == 0] = 1
-            ck = (m, rows.tobytes())
-            if ck not in pick_cache:
-                Z = (Xr - mu) / sd
-                yrs = year[rows]
-                D = weighted_distance(Z, Z, wv).astype(np.float32)
-                D[yrs[:, None] == yrs[None, :]] = np.inf                   # other years only
-                pick_cache = {ck: analog_pick(D, yrs)}
-                del D
-            A = analog_mean(pick_cache[ck], Y)
-            best = None
-            for w in BLEND_W:
-                pred = (1 - w) * cvreg + w * A
-                mse = float(np.mean((Y - pred) ** 2))
-                if best is None or mse < best[1]:
-                    best = (w, mse, pred)
-            w, mse, pred = best
-            sk = skill(pred, Y, q)
-            ska = skill(A, Y, q)
-            key = f"{var}|{per}|analog|{m}"
-            arrays.update({f"{key}|w": np.array([w]), f"{key}|sdres": sk["sdres"].astype(np.float32),
-                           f"{key}|q": q.astype(np.float32), f"{key}|amu": mu, f"{key}|asd": sd})
-            if var == "p":
-                for extra in ("zc", "pw"):
-                    arrays[f"{key}|{extra}"] = arrays[f"{var}|{per}|bsr|{m}|{extra}"]
-            mse_clim = float(np.mean((Y - Y.mean(0)) ** 2))
-            meta_combos[key] = {"features": names, "weights": [float(x) for x in wv], "k": ANALOG_K,
-                                "per_year": ANALOG_PER_YEAR, "blend_weight": w, "rows": int(rows.sum()),
-                                "msss": round(1 - mse / mse_clim, 4),
-                                "corr": round(float(np.nanmean(sk["corr"])), 3), "hss2": round(float(np.nanmean(sk["hss2"])), 3),
-                                "hss3": round(float(np.nanmean(sk["hss3"])), 3),
-                                "analog_only": {"corr": round(float(np.nanmean(ska["corr"])), 3),
-                                                "hss2": round(float(np.nanmean(ska["hss2"])), 3)}}
-            skill_maps[key] = {"corr": bc.pack(smooth(us, sk["corr"], 1), 100), "hss2": bc.pack(smooth(us, sk["hss2"], 1), 100),
-                               "hss3": bc.pack(smooth(us, sk["hss3"], 1), 100)}
-        del blend_jobs
-        log.info("outlook %s / analogs blended", period)
     nr, nc = us.shape
     grid = {"lat_n": float(us.lats[0]), "lon_w": float(us.lons[0]), "res": float(abs(us.lats[1] - us.lats[0])),
             "nrows": int(nr), "ncols": int(nc)}
