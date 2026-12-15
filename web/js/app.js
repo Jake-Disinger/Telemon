@@ -11,9 +11,46 @@
   const MODEL_KEYS = Object.keys(C.models);
   const $ = s => document.querySelector(s);
 
-  const state = { tab: "pna", view: "all", model: "eps", cycle: null, follow: true, n: 6, members: false };
-  let manifest = { models: {} }, analysis = null;
-  const cache = {};
+  const state = { tab: "pna", view: "all", model: "eps", cycle: null, follow: true, n: 6, members: false,
+                  scale: savedScale() };
+  let manifest = { models: {} }, analysis = null, analysisRaw = null;
+  const cache = {}, scaledCache = {};
+
+  /* ---------- optional weathermodels.com scale (display only) -------------- */
+  // The stored data is on the CPC scale. With the other scale picked, NAO/PNA/EPO are
+  // shown as gain * value + offset, fitted to saved weathermodels.com charts by
+  // pipeline/fit_display_scale.py (data/display_scale.json; config.js has the fallback).
+  const SC = C.displayScale || { indices: {} };
+  let scaleTable = Object.assign({}, SC.indices);
+  function savedScale() {
+    try { const v = localStorage.getItem("tele-scale"); if (v === "cpc" || v === "wm") return v; } catch (e) { /* storage off */ }
+    return (C.displayScale && C.displayScale.default) || "cpc";
+  }
+  function scaleOf(idx) {
+    if (state.scale !== "wm") return null;
+    const s = scaleTable[idx];
+    return s && (SC.apply || []).includes(idx) ? s : null;
+  }
+  const scaleArr = (a, s) => a.map(v => (v === null || v === undefined) ? v : s.gain * v + s.offset);
+  function scaleRun(j) {
+    if (!j || !j.indices) return j;
+    const o = Object.assign({}, j, { indices: Object.assign({}, j.indices) });
+    Object.keys(o.indices).forEach(idx => {
+      const s = scaleOf(idx);
+      if (!s || !o.indices[idx]) return;
+      const d = Object.assign({}, o.indices[idx]);
+      ["value", "mean"].forEach(k => { if (Array.isArray(d[k])) d[k] = scaleArr(d[k], s); });
+      if (Array.isArray(d.members)) d.members = d.members.map(m => scaleArr(m, s));
+      o.indices[idx] = d;
+    });
+    return o;
+  }
+  function scaleAnalysis() {
+    if (!analysisRaw) { analysis = null; return; }
+    analysis = Object.assign({}, analysisRaw);
+    LINE_IDX.forEach(idx => { const s = scaleOf(idx); if (s && Array.isArray(analysis[idx])) analysis[idx] = scaleArr(analysis[idx], s); });
+  }
+  const siteLbl = idx => C.siteLabel + (scaleOf(idx) ? " · weathermodels.com scale" : "");
 
   /* ---------- data ------------------------------------------------------- */
   const pad2 = n => String(n).padStart(2, "0");
@@ -36,10 +73,15 @@
     if (!r.ok) throw new Error(path + " " + r.status);
     return r.json();
   }
-  async function loadRun(model, run) {
+  async function loadRunRaw(model, run) {
     const k = model + "/" + run;
     if (!(k in cache)) cache[k] = getJSON(`runs/${model}/${run}.json`).catch(() => null);
     return cache[k];
+  }
+  async function loadRun(model, run) {          // what the charts draw (scaled if chosen)
+    const k = state.scale + "|" + model + "/" + run;
+    if (!(k in scaledCache)) scaledCache[k] = loadRunRaw(model, run).then(j => state.scale === "wm" ? scaleRun(j) : j);
+    return scaledCache[k];
   }
   const runsOf = m => (manifest.models[m] && manifest.models[m].runs) || [];
   function allCycles() {
@@ -183,7 +225,7 @@
     series.unshift(Object.assign({ points: obs }, OBS));
     const info = C.indices[idx];
     TC.lineChart(container, {
-      title: `${info.name} [${info.abbr}] Forecast`, sub: runText(cycle), site: C.siteLabel,
+      title: `${info.name} [${info.abbr}] Forecast`, sub: runText(cycle), site: siteLbl(idx),
       x0, x1, series, legend: legendAll(present), initTime: runMs(cycle), labelPhase: 1,
       yTitle: idx === "aam" ? "global relative AAM, standardized (σ)" : null
     });
@@ -201,14 +243,14 @@
       const nd = Math.round((ts[ts.length - 1] - ts[0]) / DAY);
       TC.boxChart(container, {
         title: `${md.short} ${info.name} [${info.abbr}]   ${d.members.length}-member ensemble`,
-        sub: `${nd}-day forecast · ${runText(r)}`, site: C.siteLabel,
+        sub: `${nd}-day forecast · ${runText(r)}`, site: siteLbl(idx),
         times: ts, stats: ts.map((_, i) => ensStats(d.members, i)), members: d.members,
         showMembers: state.members, memberColor: md.color
       });
     } else {
       const [x0, x1] = xRange(r);
       TC.lineChart(container, {
-        title: `${md.short} ${info.name} [${info.abbr}] Forecast`, sub: runText(r), site: C.siteLabel,
+        title: `${md.short} ${info.name} [${info.abbr}] Forecast`, sub: runText(r), site: siteLbl(idx),
         x0, x1, initTime: runMs(r), labelPhase: 1,
         series: [Object.assign({ points: obsSeries(idx, x0, runMs(r)) }, OBS),
                  { label: md.label, color: md.color, symbol: md.symbol, filled: md.filled, points: centralSeries(j, idx), ms: 6 }],
@@ -242,7 +284,7 @@
       legend.unshift({ label: runLabel(all[i]), color: col, symbol: md.symbol, filled: i === 0, textColor: i === 0 ? md.color : "#555" });
     }
     TC.lineChart(container, {
-      title: `${md.short}${md.kind === "ens" ? " mean" : ""} ${info.abbr} — last ${k} runs`, sub: runText(all[0]), site: C.siteLabel,
+      title: `${md.short}${md.kind === "ens" ? " mean" : ""} ${info.abbr} — last ${k} runs`, sub: runText(all[0]), site: siteLbl(idx),
       x0, x1, series, legend, initTime: runMs(all[0]), labelPhase: 1,
       legendX: 610, legendColW: 140, legendPerRow: 4, top: 70 + Math.max(0, Math.ceil(k / 4) - 2) * 22
     });
@@ -465,7 +507,7 @@
   window.__teleTest = { gwoFromDaily: (m, a, b) => gwoFromDaily(m, a, b), GWO_TEND, DAY };   // for automated checks
 
   function appContext() {
-    return { C, getJSON, loadRun, runMs, runLabel, initLabel, manifest: () => manifest, analysis: () => analysis, state };
+    return { C, getJSON, loadRun: loadRunRaw, runMs, runLabel, initLabel, manifest: () => manifest, analysis: () => analysisRaw, state };
   }
 
   /* ---------- render ------------------------------------------------------- */
@@ -549,7 +591,13 @@
       const changed = JSON.stringify(m.models) !== JSON.stringify(manifest.models);
       manifest = m;
       if (changed || first) {
-        analysis = await getJSON("analysis.json", true).catch(() => null);
+        analysisRaw = await getJSON("analysis.json", true).catch(() => null);
+        const fitted = await getJSON("display_scale.json", true).catch(() => null);
+        if (fitted && fitted.indices) Object.keys(fitted.indices).forEach(k => {
+          const f = fitted.indices[k];
+          if (f && isFinite(f.gain) && isFinite(f.offset)) scaleTable[k] = { gain: f.gain, offset: f.offset };
+        });
+        scaleAnalysis();
         if (!runsOf(state.model).length) state.model = MODEL_KEYS.find(k => runsOf(k).length) || state.model;
         $("#status").textContent = m.demo ? "DEMO DATA — synthetic values, not real forecasts" : "";
         render();
@@ -571,6 +619,12 @@
     $("#latestBtn").onclick = () => { state.follow = true; state.cycle = null; render(); };
     $("#trendN").onchange = e => { state.n = +e.target.value; render(); };
     $("#memChk").onchange = e => { state.members = e.target.checked; render(); };
+    $("#scaleSel").value = state.scale;
+    $("#scaleSel").onchange = e => {
+      state.scale = e.target.value;
+      try { localStorage.setItem("tele-scale", state.scale); } catch (err) { /* storage off */ }
+      scaleAnalysis(); render();
+    };
     $("#pngBtn").onclick = () => {
       const svgs = document.querySelectorAll("#main svg");
       svgs.forEach((s, i) => TC.exportPNG(s, `${state.tab}_${state.view}_${state.cycle}${svgs.length > 1 ? "_" + (i + 1) : ""}.png`));

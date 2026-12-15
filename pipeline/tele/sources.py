@@ -23,6 +23,10 @@ class Source:
         self.kind = cfg["kind"]                       # "det" or "ens"
         self.u_levels = sorted(set(u_levels))
         self.steps = list(range(0, cfg["max_hours"] + 1, cfg["step_hours"]))
+        # step whose file decides whether a run is "available"; lets max_hours reach
+        # steps a provider sometimes posts late without blocking the whole run
+        ph = cfg.get("probe_hours", cfg["max_hours"])
+        self.probe_step = max(st for st in self.steps if st <= ph)
 
     def cycles(self):
         return self.cfg["cycles"]
@@ -51,7 +55,7 @@ class NCEPSource(Source):
         return fmt(self.cfg["url"], run, step, member=member)
 
     def probe_url(self, run):
-        return self.url(run, self.steps[-1], self.members()[-1]) + ".idx"
+        return self.url(run, self.probe_step, self.members()[-1]) + ".idx"
 
     def fetch_step(self, run, step):
         out = {}
@@ -94,7 +98,7 @@ class ECMWFSource(Source):
         return fmt(self.cfg["url"], run, step)
 
     def probe_url(self, run):
-        return self.url(run, self.steps[-1]).replace(".grib2", ".index")
+        return self.url(run, self.probe_step).replace(".grib2", ".index")
 
     def fetch_step(self, run, step):
         url = self.url(run, step)
@@ -132,7 +136,7 @@ class MSCSource(Source):
         return fmt(self.cfg["url"], run, step, var=var, lev=lev)
 
     def probe_url(self, run):
-        return self.url(run, self.steps[-1], "HGT", "ISBL_0500")
+        return self.url(run, self.probe_step, "HGT", "ISBL_0500")
 
     def fetch_step(self, run, step):
         out = {}

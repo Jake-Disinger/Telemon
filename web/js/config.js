@@ -18,6 +18,20 @@ window.TELE_CONFIG = {
     geps: { label: "CANADA GEPS",    short: "CANADA GEPS",color: "#c2255c", symbol: "circle",   filled: false, kind: "ens" }
   },
 
+  // "Scale" menu. CPC = the stored values (CPC's normalization). "weathermodels.com" shows
+  // NAO, PNA and EPO as gain * value + offset so they read like that site's charts.
+  // data/display_scale.json (written by pipeline/fit_display_scale.py from charts saved
+  // in reference/weathermodels/) replaces these numbers when present. AO already matches.
+  displayScale: {
+    default: "wm",
+    apply: ["nao", "pna", "epo"],
+    indices: {
+      nao: { gain: 2.51, offset: -0.04 },
+      pna: { gain: 2.25, offset: -1.26 },
+      epo: { gain: 0.76, offset: -0.20 }
+    }
+  },
+
   indices: {
     nao: { name: "North Atlantic Oscillation", abbr: "NAO" },
     ao:  { name: "Arctic Oscillation",         abbr: "AO"  },

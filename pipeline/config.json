@@ -74,7 +74,7 @@
         12
       ],
       "step_hours": 12,
-      "max_hours": 240,
+      "max_hours": 360,
       "url": "https://data.ecmwf.int/forecasts/{ymd}/{hh}z/ifs/0p25/oper/{ymdh}0000-{step}h-oper-fc.grib2"
     },
     "eps": {
@@ -113,7 +113,7 @@
       ],
       "step_hours": 24,
       "max_hours": 384,
-      "url": "https://dd.weather.gc.ca/ensemble/geps/grib2/raw/{hh}/{fff}/CMC_geps-raw_{var}_{lev}_latlon0p5x0p5_{ymdh}_P{fff}_allmbrs.grib2"
+      "url": "https://dd.weather.gc.ca/{ymd}/WXO-DD/ensemble/geps/grib2/raw/{hh}/{fff}/CMC_geps-raw_{var}_{lev}_latlon0p5x0p5_{ymdh}_P{fff}_allmbrs.grib2"
     }
   },
   "maps": {

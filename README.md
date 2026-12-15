@@ -88,6 +88,17 @@ AO, EPO and AAM are divided by the standard deviation of the 1991–2020 monthly
 
 The black **observed** line comes from GFS f000 analyses, set by `analysis_model` in `config.json`. Its history is seeded from Reanalysis-1 by `backfill_analysis.py`.
 
+### weathermodels.com scale (Scale menu)
+
+weathermodels.com draws the same NAO, PNA and EPO patterns as this site but on a different scale: their NAO and PNA swing about 2.3–2.5 times as far and their EPO about a quarter less. Their AO already matches. The **Scale** menu on the page can show NAO, PNA and EPO as `gain × value + offset` so the charts read like theirs. The stored data, scorecard and outlook stay on CPC's scale.
+
+The gain and offset are fitted from their charts:
+1. Save a weathermodels.com NAO, AO, PNA or EPO chart into `reference/weathermodels/` as `YYYYMMDDHH_index.png`, using the run in their "Updated -->" label, for example `2026121500_nao.png`. GitHub's **Add file → Upload files** works for this.
+2. On the next ingest, `pipeline/fit_display_scale.py` reads the observed line and the GFS and ECMWF HRES markers from every saved chart whose run is still stored. It fits each index and writes `data/display_scale.json`, which the page uses.
+3. More charts from different runs give a steadier fit.
+
+The numbers in `web/js/config.js` (`displayScale`) are used until that file exists. `default` there sets which scale the page opens with.
+
 ## Models and data sources (pipeline/config.json)
 
 | Key | Source | Default cycles / steps | Notes |
