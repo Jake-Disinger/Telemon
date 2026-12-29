@@ -5,6 +5,7 @@
   const C = window.TELE_CONFIG, TC = window.TeleCharts, DAY = TC.DAY, MON = TC.MON;
   const EMBED = window.TELE_EMBED || null;              // single-file demo build
   const TABS = ["overview", "nao", "ao", "pna", "epo", "aam", "mjo", "gwo", "bsr", "typhoon", "outlook", "analogs", "score", "outlooks"];
+  const HOME_TABS = ["mjo", "gwo", "bsr", "typhoon", "outlook", "analogs"];   // tabs with a town read-out
   const STANDALONE = ["outlooks", "bsr", "typhoon", "score", "outlook", "analogs"];          // tabs with their own controls
   const TAB_LABEL = { overview: "Overview", outlooks: "CPC Outlooks", gwo: "GWO", bsr: "Bering Sea Rule", typhoon: "Typhoon Rule", score: "Scorecard", outlook: "Outlook (exp.)", analogs: "Analogs (exp.)" };
   const LINE_IDX = ["nao", "ao", "pna", "epo", "aam"];
@@ -12,7 +13,7 @@
   const $ = s => document.querySelector(s);
 
   const state = { tab: "pna", view: "all", model: "eps", cycle: null, follow: true, n: 6, members: false,
-                  scale: savedScale() };
+                  scale: savedScale(), bias: savedBias() };
   let manifest = { models: {} }, analysis = null, analysisRaw = null;
   const cache = {}, scaledCache = {};
 
@@ -50,7 +51,46 @@
     analysis = Object.assign({}, analysisRaw);
     LINE_IDX.forEach(idx => { const s = scaleOf(idx); if (s && Array.isArray(analysis[idx])) analysis[idx] = scaleArr(analysis[idx], s); });
   }
-  const siteLbl = idx => C.siteLabel + (scaleOf(idx) ? " · weathermodels.com scale" : "");
+  const siteLbl = idx => C.siteLabel + (state.bias === "corr" && BIAS_IDX.includes(idx) ? " · bias-corrected" : "")
+    + (scaleOf(idx) ? " · weathermodels.com scale" : "");
+
+  /* ---------- optional bias correction (display only) ------------------------ */
+  // Subtracts each model's mean error by lead day from the scorecard (forecast minus
+  // analysis over the stored runs), shrunk toward zero when the sample is small:
+  // shift = bias * n / (n + shrinkN). Applied before the display scale.
+  const BC = Object.assign({ default: "raw", shrinkN: 40, minN: 20, indices: ["nao", "ao", "pna", "epo", "aam"] }, C.biasCorrection || {});
+  const BIAS_IDX = BC.indices;
+  let scorecard = null;
+  function savedBias() {
+    try { const v = localStorage.getItem("tele-bias"); if (v === "raw" || v === "corr") return v; } catch (e) { /* storage off */ }
+    return (C.biasCorrection && C.biasCorrection.default) || "raw";
+  }
+  function biasShift(model, idx, hours) {
+    const sm = scorecard && scorecard.models && scorecard.models[model] && scorecard.models[model][idx];
+    if (!sm) return 0;
+    // leads without enough verified runs yet (e.g. days 11-15 of a model that used to stop
+    // at day 10) keep the shift of the longest lead that has them, so lines don't jump
+    for (let L = Math.max(1, Math.min(scorecard.max_lead || 16, Math.floor((hours + 12) / 24))); L >= 1; L--) {
+      const e = sm[String(L)];
+      if (e && e.n >= BC.minN && isFinite(e.bias)) return e.bias * e.n / (e.n + BC.shrinkN);
+    }
+    return 0;
+  }
+  function correctRun(model, j) {
+    if (!j || !j.indices || !scorecard) return j;
+    const o = Object.assign({}, j, { indices: Object.assign({}, j.indices) });
+    BIAS_IDX.forEach(idx => {
+      const d0 = o.indices[idx];
+      if (!d0) return;
+      const sh = (j.steps || []).map(h => biasShift(model, idx, h));
+      const fix = a => a.map((v, i) => (v === null || v === undefined) ? v : v - (sh[i] || 0));
+      const d = Object.assign({}, d0);
+      ["value", "mean"].forEach(k => { if (Array.isArray(d[k])) d[k] = fix(d[k]); });
+      if (Array.isArray(d.members)) d.members = d.members.map(fix);
+      o.indices[idx] = d;
+    });
+    return o;
+  }
 
   /* ---------- data ------------------------------------------------------- */
   const pad2 = n => String(n).padStart(2, "0");
@@ -79,8 +119,10 @@
     return cache[k];
   }
   async function loadRun(model, run) {          // what the charts draw (scaled if chosen)
-    const k = state.scale + "|" + model + "/" + run;
-    if (!(k in scaledCache)) scaledCache[k] = loadRunRaw(model, run).then(j => state.scale === "wm" ? scaleRun(j) : j);
+    const k = state.bias + "|" + state.scale + "|" + model + "/" + run;
+    if (!(k in scaledCache)) scaledCache[k] = loadRunRaw(model, run)
+      .then(j => state.bias === "corr" ? correctRun(model, j) : j)
+      .then(j => state.scale === "wm" ? scaleRun(j) : j);
     return scaledCache[k];
   }
   const runsOf = m => (manifest.models[m] && manifest.models[m].runs) || [];
@@ -180,7 +222,8 @@
   }
 
   function writeHash() {
-    const h = `tab=${state.tab}&view=${state.view}&model=${state.model}&n=${state.n}&mem=${state.members ? 1 : 0}` + (state.follow ? "" : `&run=${state.cycle}`);
+    const h = `tab=${state.tab}&view=${state.view}&model=${state.model}&n=${state.n}&mem=${state.members ? 1 : 0}` + (state.follow ? "" : `&run=${state.cycle}`)
+      + (window.TeleLocation ? window.TeleLocation.hashPart() : "");
     try { history.replaceState(null, "", "#" + h); } catch (e) { /* sandboxed */ }
   }
   function readHash() {
@@ -191,6 +234,7 @@
     if (p.get("n")) state.n = Math.max(2, Math.min(12, +p.get("n")));
     state.members = p.get("mem") === "1";
     if (p.get("run")) { state.cycle = p.get("run"); state.follow = false; }
+    if (window.TeleLocation) window.TeleLocation.fromHash(p);
   }
 
   /* ---------- chart builders ---------------------------------------------- */
@@ -518,6 +562,11 @@
     if (cycles.length && (state.follow || !state.cycle || !cycles.includes(state.cycle))) state.cycle = cycles[0];
     buildTabs(); buildControls(); writeHash();
     const main = $("#main");
+    const lb = $("#locbar");
+    if (lb && window.TeleLocation) {
+      lb.style.display = HOME_TABS.includes(state.tab) ? "" : "none";
+      if (HOME_TABS.includes(state.tab)) window.TeleLocation.mount(lb, () => { writeHash(); render(); });
+    }
     if (state.tab === "outlook") {
       $("#updated").textContent = manifest.updated ? `Data updated ${manifest.updated.replace("T", " ")}` : "";
       return window.TeleOutlook.render(main, appContext());
@@ -592,6 +641,7 @@
       manifest = m;
       if (changed || first) {
         analysisRaw = await getJSON("analysis.json", true).catch(() => null);
+        scorecard = await getJSON("scorecard.json", true).catch(() => null);
         const fitted = await getJSON("display_scale.json", true).catch(() => null);
         if (fitted && fitted.indices) Object.keys(fitted.indices).forEach(k => {
           const f = fitted.indices[k];
@@ -619,6 +669,12 @@
     $("#latestBtn").onclick = () => { state.follow = true; state.cycle = null; render(); };
     $("#trendN").onchange = e => { state.n = +e.target.value; render(); };
     $("#memChk").onchange = e => { state.members = e.target.checked; render(); };
+    $("#biasSel").value = state.bias;
+    $("#biasSel").onchange = e => {
+      state.bias = e.target.value;
+      try { localStorage.setItem("tele-bias", state.bias); } catch (err) { /* storage off */ }
+      render();
+    };
     $("#scaleSel").value = state.scale;
     $("#scaleSel").onchange = e => {
       state.scale = e.target.value;

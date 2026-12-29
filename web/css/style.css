@@ -12,6 +12,10 @@ body { margin:0; font: 14px/1.4 Arial, Helvetica, "Liberation Sans", sans-serif;
 #controls { display:flex; flex-wrap:wrap; align-items:center; gap:10px 22px; padding:9px 16px; background:#fff; border-bottom:1px solid var(--line); }
 .ctl { display:flex; align-items:center; gap:6px; }
 .ctl.right { margin-left:auto; }
+#locbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px 22px; padding:7px 16px; background:#f7f9fb; border-bottom:1px solid var(--line); }
+#locbar .loc-wfo { width:58px; text-transform:uppercase; font-weight:700; text-align:center; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+#locbar .loc-town { max-width:260px; }
+#locbar .loc-note { color:#5a6676; font-size:12.5px; }
 .lab { font-size:12px; text-transform:uppercase; letter-spacing:.6px; color:var(--muted); font-weight:700; }
 select, button { font:inherit; color:var(--ink); background:#fff; border:1px solid #b9c2cc; border-radius:4px; padding:4px 8px; height:30px; cursor:pointer; }
 button:hover, select:hover { border-color:#7d8a98; }

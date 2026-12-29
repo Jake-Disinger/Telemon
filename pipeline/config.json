@@ -1,4 +1,5 @@
 {
+  "bias_correction": {"enabled": true, "shrink_n": 40, "min_n": 20},
   "_comment": "Paths are relative to this file. URL templates use {ymd} {hh} {ymdh} {fff} {step} (+{member} for GEFS, {var} {lev} for GEPS).",
   "data_dir": "../web/data",
   "state_dir": "./state",

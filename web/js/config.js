@@ -32,6 +32,12 @@ window.TELE_CONFIG = {
     }
   },
 
+  // "Bias" menu. Corrected removes each model's average error by lead day (from
+  // scorecard.json: forecast minus analysis over the stored runs) from NAO, AO, PNA, EPO
+  // and AAM, shrunk toward zero for small samples: shift = bias * n / (n + shrinkN).
+  // Leads with fewer than minN verified runs are left alone.
+  biasCorrection: { default: "corr", shrinkN: 40, minN: 20, indices: ["nao", "ao", "pna", "epo", "aam"] },
+
   indices: {
     nao: { name: "North Atlantic Oscillation", abbr: "NAO" },
     ao:  { name: "Arctic Oscillation",         abbr: "AO"  },

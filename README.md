@@ -88,6 +88,27 @@ AO, EPO and AAM are divided by the standard deviation of the 1991–2020 monthly
 
 The black **observed** line comes from GFS f000 analyses, set by `analysis_model` in `config.json`. Its history is seeded from Reanalysis-1 by `backfill_analysis.py`.
 
+### Location (CWA and town)
+
+The MJO, GWO, Bering Sea Rule, Typhoon Rule, Outlook and Analogs tabs read out one point under their US maps. The bar above those tabs picks it. Type any NWS office ID in **CWA** and press Enter (JKL, LMK, OUN…), then pick a **Town** in that CWA. The largest towns are listed first, then every town A–Z. The CWA is outlined on the maps. The choice is remembered in the browser and kept in the page link (`&cwa=…&town=…`), so a shared link opens on the same town.
+
+- CWA boundaries come from the NWS reference map service, the same one the SPC mesoanalysis page uses. Each boundary is cached in the browser after the first load. If the service is down, the menu lists towns within 120 km of the current one instead.
+- The towns are the GeoNames populated places in `web/geo/places_us.json` (CC BY 4.0), plus smaller towns from the US Cities Database (kelvins/US-Cities-Database, MIT) in `web/geo/towns_us.json`.
+- `home` in `web/js/config.js` is the starting point for a first-time visitor.
+
+### Bias correction (Bias menu)
+
+**Corrected** subtracts each model's average error for that lead day from NAO, AO, PNA, EPO and AAM. The errors come from the Scorecard (forecast minus analysis over the stored runs). The correction is shrunk toward zero while the sample is small: shift = bias × n / (n + 40). Leads with fewer than 20 verified runs reuse the shift of the longest lead that has enough. **Raw** shows the models as they come.
+
+The experimental outlook uses the same correction on its model inputs, set by `bias_correction` in `pipeline/config.json`. The Scorecard itself always scores the raw forecasts.
+
+In a test that learned the errors from runs before 10 Dec and applied them to runs after, the correction cut the mean absolute error for nearly every model and index:
+- GFS AAM: 0.77 → 0.21
+- GFS AO: 0.76 → 0.61
+- GEFS AO: 0.71 → 0.58
+
+The one exception was ECMWF AIFS EPO, which went from 0.74 to 0.79.
+
 ### weathermodels.com scale (Scale menu)
 
 weathermodels.com draws the same NAO, PNA and EPO patterns as this site but on a different scale: their NAO and PNA swing about 2.3–2.5 times as far and their EPO about a quarter less. Their AO already matches. The **Scale** menu on the page can show NAO, PNA and EPO as `gain × value + offset` so the charts read like theirs. The stored data, scorecard and outlook stay on CPC's scale.

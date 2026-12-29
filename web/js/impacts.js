@@ -155,6 +155,12 @@
     const lines = el("g", { "clip-path": `url(#${fid})` }, svg);
     if (s.us.context) TM.drawLines(lines, s.us.context, pr, { stroke: "#9aa3ad", "stroke-width": 0.8 }, false, MW * 0.3);
     TM.drawLines(lines, s.us.states, pr, { stroke: "#3a3a3a", "stroke-width": 0.7, "stroke-linejoin": "round" }, false, MW * 0.3);
+    const ol = s.home && window.TeleLocation && window.TeleLocation.outline();
+    if (ol) {                                          // the chosen CWA
+      let od = "";
+      for (const r of ol) { r.forEach(([lo, la], i) => { od += (i ? "L" : "M") + pr.x(lo < 0 ? lo + 360 : lo).toFixed(1) + "," + pr.y(la).toFixed(1); }); od += "Z"; }
+      el("path", { d: od, fill: "none", stroke: "#111", "stroke-width": 1.6, "stroke-linejoin": "round" }, lines);
+    }
     if (s.home) {
       const x = pr.x(s.home.lon < 0 ? s.home.lon + 360 : s.home.lon), y = pr.y(s.home.lat);
       el("circle", { cx: x, cy: y, r: 5, fill: "#fff", stroke: "#000", "stroke-width": 2 }, svg);

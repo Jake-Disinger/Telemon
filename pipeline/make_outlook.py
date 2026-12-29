@@ -192,7 +192,31 @@ def daily_obs(an):
     return out
 
 
-def daily_forecast(run, name):
+def bias_shifts(data_dir, opts):
+    """Lead-day mean errors from scorecard.json -> f(model, index, hours) to subtract.
+
+    Shrunk toward zero for small samples (bias * n / (n + shrink_n)), the same
+    correction the page's Bias menu applies. Returns None when switched off."""
+    if not opts or not opts.get("enabled", True):
+        return None
+    try:
+        sc = json.load(open(os.path.join(data_dir, "scorecard.json")))
+    except (OSError, ValueError):
+        return None
+    k, nmin, top = opts.get("shrink_n", 40), opts.get("min_n", 20), sc.get("max_lead", 16)
+
+    def f(model, name, h):
+        scores = sc.get("models", {}).get(model, {}).get(name, {})
+        # leads without enough verified runs keep the shift of the longest lead that has them
+        for L in range(max(1, min(top, int((h + 12) // 24))), 0, -1):
+            e = scores.get(str(L))
+            if e and e.get("n", 0) >= nmin and e.get("bias") is not None:
+                return e["bias"] * e["n"] / (e["n"] + k)
+        return 0.0
+    return f
+
+
+def daily_forecast(run, name, shift=None, model=None):
     """run json -> {date: daily mean} for an index (deterministic value or ensemble mean)."""
     blk = run.get("indices", {}).get(name)
     s = blk and (blk.get("value") or blk.get("mean"))
@@ -202,6 +226,8 @@ def daily_forecast(run, name):
     acc = {}
     for h, v in zip(run["steps"], s):
         if v is not None and h > 0:
+            if shift:
+                v = v - shift(model, name, h)
             acc.setdefault((t0 + dt.timedelta(hours=h)).date(), []).append(v)
     return {d: float(np.mean(v)) for d, v in acc.items()}
 
@@ -303,7 +329,7 @@ class Model:
         return self.get(key, "ymean") + ((X - self.get(key, "xmu")) / self.get(key, "xsd")) @ W
 
 
-def make(data_dir, state_dir, config_models, now=None):
+def make(data_dir, state_dir, config_models, now=None, bias_opts=None):
     mpath = os.path.join(state_dir, "outlook_model.npz")
     if not os.path.exists(mpath):
         log.info("no outlook model yet (run Setup); skipping"); return None
@@ -341,7 +367,8 @@ def make(data_dir, state_dir, config_models, now=None):
         pass
 
     # ---- inputs ----------------------------------------------------------------
-    fc = {m: {k: daily_forecast(r, k) for k in ("nao", "ao", "pna", "epo", "aam")} for m, r in runs.items()}
+    shift = bias_shifts(data_dir, bias_opts)
+    fc = {m: {k: daily_forecast(r, k, shift, m) for k in ("nao", "ao", "pna", "epo", "aam")} for m, r in runs.items()}
     cons_aam = {}
     for m in fc:
         for d, v in fc[m]["aam"].items():
@@ -497,7 +524,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     from run_ingest import load_config
     cfg = load_config(os.path.join(HERE, "config.json"))
-    make(cfg["data_dir"], cfg["state_dir"], list(cfg["models"]))
+    make(cfg["data_dir"], cfg["state_dir"], list(cfg["models"]), bias_opts=cfg.get("bias_correction", {"enabled": True}))
 
 
 if __name__ == "__main__":
